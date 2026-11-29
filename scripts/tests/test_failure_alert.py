@@ -61,6 +61,19 @@ class FailureAlertTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertIn(token, request.full_url)
 
+    def test_journal_command_matches_the_unit_manager(self):
+        env = {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "1"}
+        for runtime, scope in (("/run", ""), ("/run/user/1000", " --user"), ("", " --user")):
+            with self.subTest(runtime=runtime), mock.patch.dict(
+                os.environ, env, clear=True,
+            ), mock.patch.object(
+                MODULE.urllib.request, "urlopen", return_value=Response(),
+            ) as urlopen:
+                self.assertEqual(MODULE.send_failure_alert("ptask-distill.service", "host", runtime), 0)
+                request = urlopen.call_args.args[0]
+                text = MODULE.urllib.parse.parse_qs(request.data.decode())["text"][0]
+                self.assertIn(f"journalctl{scope} -u ptask-distill.service -n 30", text)
+
     def test_prefixed_credentials_and_digest_chat_precedence(self):
         token = "123456789:" + "C" * 35
         with mock.patch.dict(
@@ -116,7 +129,7 @@ class FailureAlertTests(unittest.TestCase):
         root = Path(__file__).parents[2]
         unit = (root / "scripts/systemd/ptask-failure-alert@.service").read_text()
         self.assertIn(
-            "ExecStart=%h/.local/libexec/ptask-failure-alert %i %H", unit
+            "ExecStart=%h/.local/libexec/ptask-failure-alert %i %H %t", unit
         )
         self.assertNotIn("TELEGRAM_BOT_TOKEN", unit.split("ExecStart=", 1)[1])
         self.assertNotIn("curl", unit.split("ExecStart=", 1)[1])

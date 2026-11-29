@@ -36,7 +36,7 @@ def condition_script():
 
 
 class DistillLeaseConditionTest(unittest.TestCase):
-    def run_condition(self, events):
+    def run_condition(self, events, token=None):
         with tempfile.TemporaryDirectory() as home:
             state = os.path.join(home, ".local", "state", "ptcompute")
             os.makedirs(state)
@@ -45,7 +45,17 @@ class DistillLeaseConditionTest(unittest.TestCase):
                     f.write(json.dumps(e) + "\n")
             bindir = os.path.join(home, "bin")
             os.makedirs(bindir)
-            for name, body in (("curl", "exit 7"), ("sleep", "exit 0")):
+            if token is None:
+                curl = "exit 7"
+            else:
+                curl = """case " $* " in
+    *" --header @- "*)
+        IFS= read -r header
+        [ "$header" = "Authorization: Bearer test-token" ] && exit 0
+        ;;
+esac
+exit 7"""
+            for name, body in (("curl", curl), ("sleep", "exit 0")):
                 path = os.path.join(bindir, name)
                 with open(path, "w") as f:
                     f.write("#!/bin/sh\n" + body + "\n")
@@ -55,11 +65,22 @@ class DistillLeaseConditionTest(unittest.TestCase):
                 "PATH": bindir + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
                 "LOCAL_LLM_URL": "http://127.0.0.1:9/v1",
             }
+            if token is not None:
+                credentials = os.path.join(home, "credentials")
+                os.mkdir(credentials)
+                with open(os.path.join(credentials, "local-llm-token"), "w") as f:
+                    f.write(token + "\n")
+                env["CREDENTIALS_DIRECTORY"] = credentials
             r = subprocess.run(
                 ["/bin/sh", "-c", condition_script()],
                 env=env, capture_output=True, text=True, timeout=120,
             )
             return r.returncode, r.stderr
+
+    def test_readiness_sends_the_systemd_credential_via_stdin(self):
+        code, err = self.run_condition([], token="test-token")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
 
     def test_stale_grant_proceeds_and_fails_closed(self):
         now = time.time()

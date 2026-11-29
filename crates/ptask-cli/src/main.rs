@@ -5331,10 +5331,17 @@ fn cmd_distill_native(db: &Db, batch: usize) -> Result<()> {
     use ptask_distill::providers::{GeminiProvider, LlmProvider, OpenAiCompatProvider};
     let cfg = ptask_core::Config::from_env().distill;
     let provider: Box<dyn LlmProvider> = match cfg.llm_backend.as_str() {
-        "local" => Box::new(OpenAiCompatProvider::new(
-            cfg.local_llm_url,
-            cfg.local_llm_model,
-        )?),
+        "local" => {
+            let mut provider = OpenAiCompatProvider::new(cfg.local_llm_url, cfg.local_llm_model)?;
+            if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+                match std::fs::read_to_string(std::path::Path::new(&dir).join("local-llm-token")) {
+                    Ok(token) => provider = provider.with_bearer_token(&token)?,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err).context("read local LLM credential"),
+                }
+            }
+            Box::new(provider)
+        }
         "gemini" => {
             let Some(key) = cfg.gemini_api_key else {
                 eprintln!("distill: GOOGLE_API_KEY is not set — failing closed (exit 3)");

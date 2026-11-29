@@ -37,7 +37,7 @@ def log_err(message: str) -> None:
     print(f"{prefix}{message}", file=sys.stderr)
 
 
-def send_failure_alert(unit: str, host: str) -> int:
+def send_failure_alert(unit: str, host: str, runtime_dir: str = "") -> int:
     token = first_nonempty("PTASK_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN")
     chat_id = first_nonempty(
         "PTASK_ACCOUNTABILITY_CHAT_ID",
@@ -48,9 +48,10 @@ def send_failure_alert(unit: str, host: str) -> int:
         log_err(f"ptask failure alert is not configured; {unit} failed on {host}")
         return 64
 
+    journal_scope = "" if runtime_dir == "/run" else " --user"
     text = (
         f"🔴 ptask unit FAILED on {host}: {unit} - "
-        f"journalctl --user -u {unit} -n 30"
+        f"journalctl{journal_scope} -u {unit} -n 30"
     )
     body = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
     request = urllib.request.Request(
@@ -71,10 +72,10 @@ def send_failure_alert(unit: str, host: str) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        log_err("usage: ptask-failure-alert UNIT HOST")
+    if len(sys.argv) not in (3, 4):
+        log_err("usage: ptask-failure-alert UNIT HOST [RUNTIME_DIR]")
         return 64
-    return send_failure_alert(sys.argv[1], sys.argv[2])
+    return send_failure_alert(*sys.argv[1:])
 
 
 if __name__ == "__main__":
