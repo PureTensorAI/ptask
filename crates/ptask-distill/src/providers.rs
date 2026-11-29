@@ -736,12 +736,34 @@ impl OpenAiCompatProvider {
         Ok(Self {
             model,
             base_url,
-            client: reqwest::blocking::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
+            client: Self::client_builder()
                 .build()
                 .context("build local llm client")?,
         })
+    }
+
+    /// Authenticate against the configured inference origin only.
+    pub fn with_bearer_token(mut self, token: &str) -> Result<Self> {
+        let token = token.trim();
+        anyhow::ensure!(!token.is_empty(), "local LLM credential is empty");
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid local LLM credential")?;
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        self.client = Self::client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()
+            .context("build authenticated local llm client")?;
+        Ok(self)
+    }
+
+    fn client_builder() -> reqwest::blocking::ClientBuilder {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
     }
 
     fn endpoint(&self) -> String {
@@ -1588,6 +1610,29 @@ mod tests {
             "request unexpectedly included min_p"
         );
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn openai_bearer_token_is_sent_only_when_configured() {
+        for token in [None, Some("distill-test-token")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let url = mock_openai_server(
+                r#"{"choices":[{"message":{"content":"true"}}]}"#,
+                move |request| tx.send(request.to_string()).unwrap(),
+            );
+            let mut provider = OpenAiCompatProvider::new(url, "local".into()).unwrap();
+            if let Some(token) = token {
+                provider = provider.with_bearer_token(token).unwrap();
+            }
+            provider.preflight().unwrap();
+            let request = rx.recv().unwrap();
+            assert_eq!(
+                request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("authorization: ")),
+                token.map(|_| "Bearer distill-test-token"),
+            );
+        }
     }
 
     #[test]

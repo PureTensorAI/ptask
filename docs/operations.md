@@ -159,6 +159,7 @@ pipeline errors.
 | `PTASK_LLM_BACKEND` | `local` | `local` (an OpenAI-compatible endpoint) or `gemini`. Any other value exits 1 before a provider call. |
 | `LOCAL_LLM_URL` | `http://127.0.0.1:8600/v1` | `local` backend base URL; `/chat/completions` is appended. |
 | `LOCAL_LLM_MODEL` | `nemotron-lightning` | `local` backend model id. |
+| systemd credential `local-llm-token` | unset | Optional raw bearer token for the local backend. Set `LoadCredential=local-llm-token:/path/to/token` in a service drop-in pointing to a root-readable token file. |
 | `GOOGLE_API_KEY` | — | `gemini` backend only, and required there. |
 | `GEMINI_CONSOLIDATE_MODEL` | `gemini-3.5-flash` | `gemini` backend model; calls use structured output with `thinkingBudget=0`. |
 
