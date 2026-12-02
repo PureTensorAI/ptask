@@ -362,6 +362,21 @@ class RestoreDrillTests(unittest.TestCase):
         self.assertIn("replication stalled", r.stderr)
         self.assertIn("1 check(s) failed: litestream", r.stderr)
 
+    def test_newer_matching_write_cannot_hide_an_older_stale_task(self):
+        execute(self.sb.live, "update tasks set updated_at=? where id=2", ago(hours=1))
+        self.healthy_backups()
+        execute(self.sb.live, "update tasks set status='done', updated_at=? where id=1", ago(hours=2))
+        r = self.drill("--replica-only")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("replication stalled", r.stderr)
+
+    def test_small_count_difference_cannot_hide_a_missing_settled_task(self):
+        self.healthy_backups()
+        execute(self.replica, "delete from tasks where id=1")
+        r = self.drill("--replica-only")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("replication stalled", r.stderr)
+
     def test_replica_missing_rows_fails(self):
         self.healthy_backups()
         execute(self.replica, "delete from tasks where id > 976")
