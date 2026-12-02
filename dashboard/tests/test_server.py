@@ -240,6 +240,21 @@ class OpenAccessTests(unittest.TestCase):
         self.assertRegex(server.VERSION, r"^\d+\.\d+\.\d+$")
         self.assertGreater(server.MAX_POST_BYTES, 400)
 
+    def test_dashboard_aggregates_cover_all_pending_tasks(self):
+        with sqlite3.connect(server.DB_PATH) as con:
+            con.execute("""WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+                INSERT INTO tasks(id,title,priority,created_at,updated_at,status,deadline)
+                SELECT 'row-'||i,'row',CASE WHEN i=5001 THEN 1 ELSE 5 END,
+                       '2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','pending',
+                       CASE WHEN i=5001 THEN '2031-01-01' END FROM n""")
+        status, _, body = self.request("GET", "/api/timeline")
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row["id"] for row in json.loads(body)["items"]], ["row-5001"])
+        status, _, body = self.request("GET", "/api/heatmap")
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row["cells"]["90d+"] for row in json.loads(body)["rows"]],
+                         [5000, 0, 0, 0, 1])
+
     def test_ui_gets_and_stream_are_open_without_credentials(self):
         os.environ["PTASK_DASH_PASS"] = "must-not-gate"
         os.environ["PTASK_DASH_USER"] = "ops"

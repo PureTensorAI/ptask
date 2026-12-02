@@ -398,21 +398,20 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+fn json_column(r: &rusqlite::Row, index: usize) -> rusqlite::Result<serde_json::Value> {
+    Ok(match r.get::<_, rusqlite::types::Value>(index)? {
+        rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => serde_json::Value::Null,
+        rusqlite::types::Value::Integer(n) => serde_json::json!(n),
+        rusqlite::types::Value::Real(f) => serde_json::json!(f),
+        rusqlite::types::Value::Text(s) => serde_json::json!(s),
+    })
+}
+
 /// One task row → the cockpit's task dict (TASK_COLS + pt_id + derived).
 fn row_to_task(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
     let mut m = serde_json::Map::new();
     for (i, col) in TASK_COLS.iter().enumerate() {
-        let v: rusqlite::types::Value = r.get(i)?;
-        m.insert(
-            (*col).to_string(),
-            match v {
-                rusqlite::types::Value::Null => serde_json::Value::Null,
-                rusqlite::types::Value::Integer(n) => serde_json::json!(n),
-                rusqlite::types::Value::Real(f) => serde_json::json!(f),
-                rusqlite::types::Value::Text(s) => serde_json::json!(s),
-                rusqlite::types::Value::Blob(_) => serde_json::Value::Null,
-            },
-        );
+        m.insert((*col).to_string(), json_column(r, i)?);
     }
     let pt_id: Option<String> = r.get(TASK_COLS.len())?;
     m.insert("pt_id".into(), serde_json::json!(pt_id));
@@ -764,27 +763,32 @@ fn api_timeline_blocking(state: AppState, headers: HeaderMap) -> Response {
     if !authed(&state, &headers) {
         return need_auth();
     }
-    match q_tasks(&state, "pending", 2000, TASK_ORDERS[DEFAULT_ORDER].1) {
-        Ok(tasks) => {
-            let mut items: Vec<serde_json::Value> = tasks
-                .into_iter()
-                .filter(|t| t["deadline_date"].is_string())
-                .map(|t| {
-                    serde_json::json!({
-                        "id": t["id"], "title": t["title"], "priority": t["priority"],
-                        "priority_score": t["priority_score"],
-                        "deadline_date": t["deadline_date"], "days_until": t["days_until"],
-                    })
-                })
-                .collect();
-            items.sort_by(|a, b| {
-                a["deadline_date"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["deadline_date"].as_str().unwrap_or(""))
-            });
-            Json(serde_json::json!({"items": items})).into_response()
+    let result = state.db.with_conn(|conn| {
+        let sql = format!(
+            "SELECT t.id, t.title, t.priority, t.priority_score, t.deadline FROM tasks t
+             WHERE t.status='pending' AND typeof(t.deadline)='text' ORDER BY {}",
+            TASK_ORDERS[DEFAULT_ORDER].1
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let deadline: String = row.get(4)?;
+            if let Some((date, days)) = parse_deadline(&deadline) {
+                let score = json_column(row, 3)?.as_f64().unwrap_or_default();
+                let item = serde_json::json!({
+                    "id": json_column(row, 0)?, "title": json_column(row, 1)?,
+                    "priority": json_column(row, 2)?, "priority_score": round4(score),
+                    "deadline_date": &date, "days_until": days
+                });
+                items.push((date, item));
+            }
         }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(items.into_iter().map(|(_, item)| item).collect::<Vec<_>>())
+    });
+    match result {
+        Ok(items) => Json(serde_json::json!({"items": items})).into_response(),
         Err(e) => jerr(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -797,34 +801,37 @@ fn api_heatmap_blocking(state: AppState, headers: HeaderMap) -> Response {
     if !authed(&state, &headers) {
         return need_auth();
     }
-    match q_tasks(&state, "pending", 5000, TASK_ORDERS[DEFAULT_ORDER].1) {
-        Ok(tasks) => {
-            let mut grid: HashMap<i64, HashMap<&str, i64>> = HashMap::new();
-            for p in 1..=5 {
-                grid.insert(p, AGE_BUCKETS.iter().map(|b| (b.2, 0)).collect());
+    let result = state.db.with_conn(|conn| {
+        let mut grid = [[0_i64; AGE_BUCKETS.len()]; 5];
+        let mut stmt = conn.prepare(
+            "SELECT priority, created_at FROM tasks WHERE status='pending'
+             AND typeof(priority)='integer' AND priority BETWEEN 1 AND 5 AND typeof(created_at)='text'"
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let p = usize::from(row.get::<_, u8>(0)?);
+            let created: String = row.get(1)?;
+            if let Some(age) = age_days(&created)
+                && let Some(bucket) = AGE_BUCKETS.iter().position(|(lo, hi, _)| age >= *lo && age < *hi)
+            {
+                grid[p - 1][bucket] += 1;
             }
-            for t in &tasks {
-                let (Some(p), Some(age)) = (t["priority"].as_i64(), t["age_days"].as_f64()) else {
-                    continue;
-                };
-                if let Some(cells) = grid.get_mut(&p) {
-                    for (lo, hi, label) in AGE_BUCKETS {
-                        if age >= lo && age < hi {
-                            *cells.get_mut(label).unwrap() += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-            let rows: Vec<serde_json::Value> = (1..=5)
+        }
+        Ok(grid)
+    });
+    match result {
+        Ok(grid) => {
+            let rows: Vec<_> = grid
+                .iter()
+                .enumerate()
                 .rev()
-                .map(|p| {
-                    let cells = &grid[&p];
-                    let mut m = serde_json::Map::new();
-                    for b in AGE_BUCKETS {
-                        m.insert(b.2.to_string(), serde_json::json!(cells[b.2]));
-                    }
-                    serde_json::json!({"priority": p, "cells": m})
+                .map(|(i, counts)| {
+                    let cells: serde_json::Map<_, _> = AGE_BUCKETS
+                        .iter()
+                        .zip(counts)
+                        .map(|((_, _, label), count)| (label.to_string(), serde_json::json!(count)))
+                        .collect();
+                    serde_json::json!({"priority": i + 1, "cells": cells})
                 })
                 .collect();
             Json(serde_json::json!({

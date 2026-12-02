@@ -94,6 +94,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import closing
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -674,12 +675,19 @@ def q_stats():
 
 def q_timeline():
     items = []
-    for t in q_tasks(status="pending", limit=2000):
-        if t["deadline_date"]:
+    with closing(connect()) as con:
+        rows = con.execute(f"""SELECT id, title, priority, priority_score, deadline FROM tasks
+                               WHERE status='pending' AND typeof(deadline)='text'
+                               ORDER BY {TASK_ORDERS[DEFAULT_TASK_ORDER]}""")
+        for row in rows:
+            deadline = _parse_deadline(row["deadline"])
+            if deadline is None:
+                continue
+            score = row["priority_score"]
             items.append({
-                "id": t["id"], "title": t["title"], "priority": t["priority"],
-                "priority_score": t["priority_score"],
-                "deadline_date": t["deadline_date"], "days_until": t["days_until"],
+                "id": row["id"], "title": row["title"], "priority": row["priority"],
+                "priority_score": round(score, 4) if isinstance(score, (int, float)) else 0.0,
+                "deadline_date": deadline[0], "days_until": deadline[1],
             })
     items.sort(key=lambda x: x["deadline_date"])
     return items
@@ -692,15 +700,17 @@ AGE_BUCKETS = [(0, 7, "0-7d"), (7, 30, "1-4w"), (30, 60, "1-2m"),
 def q_heatmap():
     """priority (5..1) x age-bucket matrix of pending-task counts."""
     grid = {p: {b[2]: 0 for b in AGE_BUCKETS} for p in range(5, 0, -1)}
-    for t in q_tasks(status="pending", limit=5000):
-        p = t["priority"]
-        age = t["age_days"]
-        if p not in grid or age is None:
-            continue
-        for lo, hi, label in AGE_BUCKETS:
-            if lo <= age < hi:
-                grid[p][label] += 1
-                break
+    with closing(connect()) as con:
+        for p, created in con.execute("""SELECT priority, created_at FROM tasks
+                                         WHERE status='pending' AND typeof(created_at)='text'"""):
+            age = _age_days(created)
+            if p not in grid or age is None:
+                continue
+            age = round(age, 1)
+            for lo, hi, label in AGE_BUCKETS:
+                if lo <= age < hi:
+                    grid[p][label] += 1
+                    break
     return {
         "buckets": [b[2] for b in AGE_BUCKETS],
         "rows": [{"priority": p, "cells": grid[p]} for p in range(5, 0, -1)],
