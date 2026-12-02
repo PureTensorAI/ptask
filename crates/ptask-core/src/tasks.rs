@@ -379,7 +379,9 @@ pub fn list_with_filter_sorted(
         sql.push_str(&conds.join(" AND "));
     }
     sql.push_str(&format!(" ORDER BY {} LIMIT ?", sort.sql()));
-    bound.push(rusqlite::types::Value::Integer(limit as i64));
+    bound.push(rusqlite::types::Value::Integer(
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    ));
     // Final placeholder index for LIMIT.
     let limit_idx = bound.len();
     sql = sql.replacen("LIMIT ?", &format!("LIMIT ?{}", limit_idx), 1);

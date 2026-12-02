@@ -4082,17 +4082,16 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
         .map(priority::parse)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let matches = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, 10_000)
-        .map_err(anyhow::Error::msg)?;
     let action = if let Some(prio) = a.set_priority.as_deref() {
-        Some(format!("set priority {}", prio))
+        format!("set priority {}", prio)
     } else if a.done {
-        Some("mark done".to_string())
+        "mark done".to_string()
     } else if a.dismiss {
-        Some("dismiss".to_string())
+        "dismiss".to_string()
     } else {
-        None
+        anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
     };
+    let matches = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?;
     let report = |failures: &[(String, String)]| {
         serde_json::json!({
             "filter": a.filter,
@@ -4113,9 +4112,6 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             )
         });
     }
-    let Some(action) = action.as_deref() else {
-        anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
-    };
     if !json_mode() {
         print_lines(ui::headline(
             "ptask · bulk",
@@ -4137,10 +4133,10 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
     // is reported and the rest still land, instead of stopping half-done.
     let mut pending: Vec<&ptask_core::Task> = matches.iter().collect();
     let mut failures: Vec<(String, String)> = Vec::new();
-    // Two passes for --done: a task blocked by a later match succeeds once
-    // its prerequisite has been completed in the first pass.
-    for pass in 0..2 {
+    // Retry only blocked tasks while completing other matches opens their prerequisites.
+    while !pending.is_empty() {
         let mut retry = Vec::new();
+        let mut progress = false;
         for t in pending {
             let ctx = task_ctx(&t.id);
             if already_applied(db, &ctx)? {
@@ -4169,18 +4165,29 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
                 tasks::dismiss_noted(db, &t.id, a.note.as_deref(), &ctx)
             };
             if let Err(e) = applied {
-                if pass == 0 && a.done && matches!(e, ptask_core::Error::Blocked(_)) {
-                    retry.push(t);
+                if a.done && matches!(e, ptask_core::Error::Blocked(_)) {
+                    retry.push((t, e.to_string()));
                 } else {
                     failures.push((
                         t.pt_id.clone().unwrap_or_else(|| t.id.clone()),
                         e.to_string(),
                     ));
                 }
+            } else {
+                progress = true;
             }
         }
-        pending = retry;
+        if !progress {
+            failures.extend(
+                retry
+                    .into_iter()
+                    .map(|(t, e)| (t.pt_id.clone().unwrap_or_else(|| t.id.clone()), e)),
+            );
+            break;
+        }
+        pending = retry.into_iter().map(|(t, _)| t).collect();
     }
+    let applied_count = matches.len() - failures.len();
     let rescored = ptask_core::scoring::run_once(db, false);
     emit(&report(&failures), || match rescored {
         Ok(r) => println!(
@@ -4188,7 +4195,7 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             ui::section(
                 "bulk applied",
                 ui::Ink::Green,
-                &format!("{} task(s) · rescored {}", matches.len(), r.tasks_scored)
+                &format!("{applied_count} task(s) · rescored {}", r.tasks_scored)
             )
         ),
         Err(e) => println!(
@@ -4196,7 +4203,7 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             ui::section(
                 "bulk applied",
                 ui::Ink::Amber,
-                &format!("{} task(s) · rescore failed: {e}", matches.len())
+                &format!("{applied_count} task(s) · rescore failed: {e}")
             )
         ),
     })?;
