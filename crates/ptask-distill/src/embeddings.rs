@@ -61,18 +61,18 @@ impl Embedder {
     /// Load MiniLM from the on-disk Hugging Face cache only. Missing assets
     /// return `Err` immediately — no download, no unbounded HTTP wait.
     pub fn from_local_hf_cache() -> Result<Self> {
-        let cache = hf_hub::Cache::from_env();
-        let repo = cache.model(MODEL_REPO.to_string());
-        let config_path = repo
-            .get("config.json")
-            .ok_or_else(|| anyhow!("MiniLM config.json missing from local HF cache"))?;
-        let tokenizer_path = repo
-            .get("tokenizer.json")
-            .ok_or_else(|| anyhow!("MiniLM tokenizer.json missing from local HF cache"))?;
-        let weights_path = repo
-            .get("model.safetensors")
-            .ok_or_else(|| anyhow!("MiniLM model.safetensors missing from local HF cache"))?;
-        Self::from_files(&config_path, &tokenizer_path, &weights_path)
+        let dir =
+            cached_model_dir().ok_or_else(|| anyhow!("MiniLM missing from local HF cache"))?;
+        Self::from_dir(&dir)
+    }
+
+    fn from_dir(dir: &Path) -> Result<Self> {
+        Self::from_files(
+            &dir.join("config.json"),
+            &dir.join("tokenizer.json"),
+            &dir.join("model.safetensors"),
+        )
+        .with_context(|| format!("loading MiniLM from {}", dir.display()))
     }
 
     /// Load from explicit on-disk paths. Useful for tests + air-gapped nodes.
@@ -81,7 +81,7 @@ impl Embedder {
         tokenizer_path: &Path,
         weights_path: &Path,
     ) -> Result<Self> {
-        let device = pick_device();
+        let device = Device::Cpu;
         info!(
             target: "ptask::embeddings",
             device = ?device,
@@ -210,48 +210,57 @@ impl Embedder {
     }
 }
 
-/// Pick the best available device. CPU only until v0.8.x adds CUDA gating
-/// — the candle CUDA feature pulls cuDNN headers and the build matrix gets
-/// noisy on nodes without an NVIDIA driver.
-fn pick_device() -> Device {
-    Device::Cpu
-}
-
-/// Default model directory if the operator wants to bypass the hub:
-/// `$PTASK_SBERT_DIR` or the HF cache snapshot for `MODEL_REPO`.
+/// Explicit model directory or the local HF cache's active revision.
 pub fn cached_model_dir() -> Option<PathBuf> {
-    if let Ok(env) = std::env::var("PTASK_SBERT_DIR") {
-        let p = PathBuf::from(env);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let cache = dirs_home()?
-        .join(".cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots");
-    let snap = std::fs::read_dir(&cache).ok()?.flatten().next()?.path();
-    if snap.join("model.safetensors").exists() {
-        Some(snap)
-    } else {
-        None
-    }
+    local_dir(
+        std::env::var_os("PTASK_SBERT_DIR").map(PathBuf::from),
+        hf_hub::Cache::from_env(),
+    )
 }
 
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+fn local_dir(explicit: Option<PathBuf>, cache: hf_hub::Cache) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        let repo = cache.model(MODEL_REPO.to_string());
+        ["config.json", "tokenizer.json", "model.safetensors"]
+            .iter()
+            .find_map(|name| repo.get(name))
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn load_or_skip() -> Option<Embedder> {
+    cached_model_dir()
+        .map(|dir| Embedder::from_dir(&dir).expect("configured or cached MiniLM must load"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn load_or_skip() -> Option<Embedder> {
-        let dir = cached_model_dir()?;
-        Embedder::from_files(
-            &dir.join("config.json"),
-            &dir.join("tokenizer.json"),
-            &dir.join("model.safetensors"),
-        )
-        .ok()
+    #[test]
+    fn offline_discovery_uses_active_ref_and_honours_explicit_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = hf_hub::Cache::new(tmp.path().to_owned());
+        let model = tmp
+            .path()
+            .join("models--sentence-transformers--all-MiniLM-L6-v2");
+        let active = model.join("snapshots/current");
+        let stale = model.join("snapshots/stale");
+        for dir in [&active, &stale] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(model.join("refs")).unwrap();
+        std::fs::write(model.join("refs/main"), "current").unwrap();
+        assert_eq!(local_dir(None, cache.clone()).as_ref(), Some(&active));
+        let explicit = tmp.path().join("missing-override");
+        assert_eq!(
+            local_dir(Some(explicit.clone()), cache),
+            Some(explicit.clone())
+        );
+        assert!(Embedder::from_dir(&explicit).is_err());
+        assert!(Embedder::from_dir(&active).is_err());
     }
 
     #[test]

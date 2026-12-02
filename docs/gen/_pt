@@ -108,6 +108,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (edit)
 _arguments "${_arguments_options[@]}" : \
+'--priority=[Set priority (1..=5 or a named level) in the same edit]:PRIORITY:_default' \
 '--deadline=[Set deadline to an ISO date/datetime, e.g. 2026-06-16]:DEADLINE:_default' \
 '--title=[Replace the title]:TITLE:_default' \
 '--desc=[Replace the description]:DESC:_default' \

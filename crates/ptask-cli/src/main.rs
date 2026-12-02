@@ -889,6 +889,9 @@ struct PriorityArgs {
 
 #[derive(clap::Args, Debug)]
 struct EditArgs {
+    /// Set priority (1..=5 or a named level) in the same edit.
+    #[arg(long, value_parser = priority::parse)]
+    priority: Option<i64>,
     /// PT-N (e.g. PT-42), bare integer (42), or title substring.
     query: String,
     /// Set deadline to an ISO date/datetime, e.g. 2026-06-16.
@@ -1102,6 +1105,11 @@ fn fingerprint_args(cmd: &Command) -> Result<String> {
             a.url
         ),
         Command::Done(a) => fingerprint_done(a),
+        // Keep pre-priority edit receipts replayable after an upgrade.
+        Command::Edit(a) if a.priority.is_none() => format!(
+            "Edit(EditArgs {{ query: {:?}, deadline: {:?}, clear_deadline: {:?}, title: {:?}, desc: {:?}, label: {:?}, unlabel: {:?} }})",
+            a.query, a.deadline, a.clear_deadline, a.title, a.desc, a.label, a.unlabel
+        ),
         Command::Dismiss(a) if a.note.is_none() => {
             format!("Dismiss(DismissArgs {{ query: {:?} }})", a.query)
         }
@@ -2289,9 +2297,9 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
     let has_deadline = a.deadline.is_some() || a.clear_deadline;
     let has_text = a.title.is_some() || a.desc.is_some();
     let has_labels = !a.label.is_empty() || !a.unlabel.is_empty();
-    if !has_deadline && !has_text && !has_labels {
+    if !has_deadline && !has_text && !has_labels && a.priority.is_none() {
         anyhow::bail!(
-            "nothing to edit; use --deadline DATE | --clear-deadline | --title T | --desc D | --label L | --unlabel L"
+            "nothing to edit; use --deadline DATE | --clear-deadline | --title T | --desc D | --label L | --unlabel L | --priority P"
         );
     }
     let task = tasks::resolve(db, &a.query).map_err(anyhow::Error::msg)?;
@@ -2304,12 +2312,11 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
             deadline: has_deadline.then_some(a.deadline.as_deref()),
             labels_add: &a.label,
             labels_remove: &a.unlabel,
-            ..Default::default()
+            priority: a.priority,
         },
         &cli_ctx(),
     )?;
-    // Only the deadline feeds a score (urgency); a text-only edit needs no rescore.
-    let note = if has_deadline {
+    let note = if has_deadline || a.priority.is_some() {
         match ptask_core::scoring::run_once(db, false) {
             Ok(r) => format!(" · rescored {}", r.tasks_scored),
             Err(e) => {
@@ -2328,6 +2335,9 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
         String::new()
     };
     let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = a.priority {
+        parts.push(format!("priority {p}"));
+    }
     if has_deadline {
         // Report what was stored (normalised), not the raw input; `--deadline
         // ''` clears too, so an empty date is never reported as set.
@@ -4072,17 +4082,16 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
         .map(priority::parse)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let matches = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, 10_000)
-        .map_err(anyhow::Error::msg)?;
     let action = if let Some(prio) = a.set_priority.as_deref() {
-        Some(format!("set priority {}", prio))
+        format!("set priority {}", prio)
     } else if a.done {
-        Some("mark done".to_string())
+        "mark done".to_string()
     } else if a.dismiss {
-        Some("dismiss".to_string())
+        "dismiss".to_string()
     } else {
-        None
+        anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
     };
+    let matches = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?;
     let report = |failures: &[(String, String)]| {
         serde_json::json!({
             "filter": a.filter,
@@ -4103,9 +4112,6 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             )
         });
     }
-    let Some(action) = action.as_deref() else {
-        anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
-    };
     if !json_mode() {
         print_lines(ui::headline(
             "ptask · bulk",
@@ -4127,10 +4133,10 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
     // is reported and the rest still land, instead of stopping half-done.
     let mut pending: Vec<&ptask_core::Task> = matches.iter().collect();
     let mut failures: Vec<(String, String)> = Vec::new();
-    // Two passes for --done: a task blocked by a later match succeeds once
-    // its prerequisite has been completed in the first pass.
-    for pass in 0..2 {
+    // Retry only blocked tasks while completing other matches opens their prerequisites.
+    while !pending.is_empty() {
         let mut retry = Vec::new();
+        let mut progress = false;
         for t in pending {
             let ctx = task_ctx(&t.id);
             if already_applied(db, &ctx)? {
@@ -4159,18 +4165,29 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
                 tasks::dismiss_noted(db, &t.id, a.note.as_deref(), &ctx)
             };
             if let Err(e) = applied {
-                if pass == 0 && a.done && matches!(e, ptask_core::Error::Blocked(_)) {
-                    retry.push(t);
+                if a.done && matches!(e, ptask_core::Error::Blocked(_)) {
+                    retry.push((t, e.to_string()));
                 } else {
                     failures.push((
                         t.pt_id.clone().unwrap_or_else(|| t.id.clone()),
                         e.to_string(),
                     ));
                 }
+            } else {
+                progress = true;
             }
         }
-        pending = retry;
+        if !progress {
+            failures.extend(
+                retry
+                    .into_iter()
+                    .map(|(t, e)| (t.pt_id.clone().unwrap_or_else(|| t.id.clone()), e)),
+            );
+            break;
+        }
+        pending = retry.into_iter().map(|(t, _)| t).collect();
     }
+    let applied_count = matches.len() - failures.len();
     let rescored = ptask_core::scoring::run_once(db, false);
     emit(&report(&failures), || match rescored {
         Ok(r) => println!(
@@ -4178,7 +4195,7 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             ui::section(
                 "bulk applied",
                 ui::Ink::Green,
-                &format!("{} task(s) · rescored {}", matches.len(), r.tasks_scored)
+                &format!("{applied_count} task(s) · rescored {}", r.tasks_scored)
             )
         ),
         Err(e) => println!(
@@ -4186,7 +4203,7 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             ui::section(
                 "bulk applied",
                 ui::Ink::Amber,
-                &format!("{} task(s) · rescore failed: {e}", matches.len())
+                &format!("{applied_count} task(s) · rescore failed: {e}")
             )
         ),
     })?;
@@ -4789,22 +4806,30 @@ fn cmd_remote(c: RemoteCommand) -> Result<()> {
         }
         RemoteCommand::Done(a) => {
             let client = remote_client(a.url.as_deref())?;
-            let task = client.done(&a.query, a.note.as_deref())?;
-            emit(
-                &remote_outcome(&task, "done", serde_json::json!({})),
-                || {
-                    println!(
-                        "{}",
-                        ui::outcome(
-                            ui::Status::Ok,
-                            "done",
-                            task.pt_id.as_deref().unwrap_or_else(|| short_id(&task.id)),
-                            &task.title,
-                            "remote"
-                        )
+            let (task, result) = client.done(&a.query, a.note.as_deref())?;
+            let (verb, detail) = match &result {
+                Some(tasks::DoneOutcome::Completed) => ("done", "remote".into()),
+                Some(tasks::DoneOutcome::Advanced { next_deadline }) => {
+                    ("advanced", format!("next {next_deadline} · remote"))
+                }
+                None => ("acknowledged", "remote".into()),
+            };
+            let receipt = result
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or_else(|| serde_json::json!({"status":"acknowledged"}));
+            emit(&remote_outcome(&task, "done", receipt), || {
+                println!(
+                    "{}",
+                    ui::outcome(
+                        ui::Status::Ok,
+                        verb,
+                        task.pt_id.as_deref().unwrap_or_else(|| short_id(&task.id)),
+                        &task.title,
+                        &detail
                     )
-                },
-            )
+                )
+            })
         }
         RemoteCommand::Priority(a) => {
             let client = remote_client(a.url.as_deref())?;
@@ -4895,7 +4920,7 @@ fn cmd_remote(c: RemoteCommand) -> Result<()> {
             let out = remote_outcome(
                 &task,
                 "reopen",
-                serde_json::json!({ "status": task.status }),
+                serde_json::json!({ "status": "pending", "status_v2": task.status }),
             );
             emit(&out, || {
                 println!(
@@ -5549,6 +5574,7 @@ mod tests {
                 deadline: Some("not-a-date".into()),
                 clear_deadline: false,
                 title: Some("changed title".into()),
+                priority: None,
                 desc: None,
                 label: vec![],
                 unlabel: vec![],

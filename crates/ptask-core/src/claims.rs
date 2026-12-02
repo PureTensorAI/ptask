@@ -178,23 +178,28 @@ pub fn claim(
     lease_minutes: Option<i64>,
     ctx: &EventCtx,
 ) -> Result<Claim> {
+    let mut conn = db.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let claim = claim_in_tx(&tx, task_uuid, lease_minutes, ctx)?;
+    tx.commit()?;
+    Ok(claim)
+}
+
+pub(crate) fn claim_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_uuid: &str,
+    lease_minutes: Option<i64>,
+    ctx: &EventCtx,
+) -> Result<Claim> {
     let now = utc_now();
     let at = crate::dates::format_iso(&now);
     let expires_at = lease_minutes.map(|m| lease_end(&now, m)).transpose()?;
     let token = new_claim_token();
-    let mut conn = db.get()?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let changed = tx.execute(
         "UPDATE tasks SET status_v2='in_progress', status='pending', updated_at=?1,
                           claimed_by=?2, claimed_at=?1, claim_expires_at=?3, claim_token=?4
          WHERE id=?5 AND status_v2 IN ('triage','backlog','todo')",
-        params![
-            crate::tasks::iso_now(),
-            ctx.actor,
-            expires_at,
-            token,
-            task_uuid
-        ],
+        params![at, ctx.actor, expires_at, token, task_uuid],
     )?;
     if changed == 0 {
         let row: Option<(String, Option<String>, Option<String>)> = tx
@@ -213,14 +218,7 @@ pub fn claim(
                 "UPDATE tasks SET status_v2='in_progress', status='pending', updated_at=?1,
                                   claimed_by=?2, claimed_at=?1, claim_expires_at=?3, claim_token=?4
                  WHERE id=?5 AND status_v2='in_progress' AND claim_expires_at IS ?6",
-                params![
-                    crate::tasks::iso_now(),
-                    ctx.actor,
-                    expires_at,
-                    token,
-                    task_uuid,
-                    old_expires
-                ],
+                params![at, ctx.actor, expires_at, token, task_uuid, old_expires],
             )?;
             if took == 0 {
                 return Err(Error::Other(match holder {
@@ -244,8 +242,7 @@ pub fn claim(
         payload["lease_minutes"] = serde_json::json!(m);
         payload["expires_at"] = serde_json::json!(e);
     }
-    crate::tasks::record_event_tx(&tx, ctx, task_uuid, "task.claimed", &payload)?;
-    tx.commit()?;
+    crate::tasks::record_event_tx(tx, ctx, task_uuid, "task.claimed", &payload)?;
     Ok(Claim {
         by: ctx.actor.clone(),
         at: Some(at),
@@ -278,10 +275,9 @@ pub fn heartbeat(
                 .into(),
         ));
     };
-    let now = utc_now();
-    let expires_at = lease_end(&now, lease_minutes)?;
     let mut conn = db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let expires_at = lease_end(&utc_now(), lease_minutes)?;
     let current = tx
         .query_row(
             "SELECT status_v2, claimed_by, claimed_at, claim_token FROM tasks WHERE id=?1",

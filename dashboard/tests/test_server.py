@@ -112,6 +112,21 @@ class DeadlineTests(unittest.TestCase):
 
 
 class JournalCursorTests(unittest.TestCase):
+    def test_read_only_path_with_uri_delimiters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tasks #1?%.db"
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE marker(id INTEGER)")
+            con.close()
+            with mock.patch.object(server, "DB_PATH", str(path)):
+                con = server.connect()
+                try:
+                    self.assertEqual(con.execute("SELECT count(*) FROM marker").fetchone()[0], 0)
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        con.execute("INSERT INTO marker VALUES (1)")
+                finally:
+                    con.close()
+
     def test_cursor_tracks_the_event_log_and_tolerates_absence(self):
         con = sqlite3.connect(":memory:")
         self.assertIsNone(server.journal_cursor(con))  # no table yet
@@ -236,9 +251,40 @@ class OpenAccessTests(unittest.TestCase):
         connection.close()
         return result
 
+    def test_history_and_notes_resolve_pt_and_uuid_to_the_same_task(self):
+        uuid = "aaaa0000-0000-0000-0000-000000000001"
+        with sqlite3.connect(server.DB_PATH) as con:
+            con.execute("ALTER TABLE tasks ADD COLUMN pt_id")
+            con.execute("ALTER TABLE tasks ADD COLUMN status_v2")
+            con.execute("INSERT INTO tasks(id,pt_id,status_v2) VALUES(?, 'PT-1','todo')", (uuid,))
+            con.execute("""INSERT INTO pt_event_log(uuid,task_uuid,event_type,payload,ts)
+                           VALUES('note',?,'task.noted','{"note":"saved"}','2026-01-01')""", (uuid,))
+        for trail in ("notes", "events"):
+            for handle in ("PT-1", uuid, uuid.upper()):
+                status, _, body = self.request("GET", f"/api/tasks/{handle}/{trail}")
+                self.assertEqual(status, 200, body)
+                self.assertEqual([r["payload"]["note"] for r in json.loads(body)["events"]], ["saved"])
+        status, _, _ = self.request("POST", "/api/tasks/aaaaaaaa/done", {})
+        self.assertEqual(status, 400)
+
     def test_semver(self):
         self.assertRegex(server.VERSION, r"^\d+\.\d+\.\d+$")
         self.assertGreater(server.MAX_POST_BYTES, 400)
+
+    def test_dashboard_aggregates_cover_all_pending_tasks(self):
+        with sqlite3.connect(server.DB_PATH) as con:
+            con.execute("""WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+                INSERT INTO tasks(id,title,priority,created_at,updated_at,status,deadline)
+                SELECT 'row-'||i,'row',CASE WHEN i=5001 THEN 1 ELSE 5 END,
+                       '2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','pending',
+                       CASE WHEN i=5001 THEN '2031-01-01' END FROM n""")
+        status, _, body = self.request("GET", "/api/timeline")
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row["id"] for row in json.loads(body)["items"]], ["row-5001"])
+        status, _, body = self.request("GET", "/api/heatmap")
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row["cells"]["90d+"] for row in json.loads(body)["rows"]],
+                         [5000, 0, 0, 0, 1])
 
     def test_ui_gets_and_stream_are_open_without_credentials(self):
         os.environ["PTASK_DASH_PASS"] = "must-not-gate"
@@ -443,7 +489,7 @@ class EditFailureTests(unittest.TestCase):
                 response.read()
                 self.assertEqual(response.status, 500)
                 self.assertEqual(execute.call_count, 1)
-                self.assertEqual(execute.call_args.args[0][0], "edit")
+                execute.assert_called_once_with(["edit", "PT-1", "--clear-deadline", "--priority=4"])
         finally:
             connection.close()
             httpd.shutdown()
@@ -905,6 +951,9 @@ class TaskOrderTests(unittest.TestCase):
             try:
                 got = server.q_tasks(status="all", limit=10,
                                      order=server.TASK_ORDERS["created"])
+                page = server.q_task_page(status="pending", limit=1)
+                self.assertEqual(page["total"], 2)
+                self.assertEqual(len(page["tasks"]), 1)
             finally:
                 server.DB_PATH = old_db
         self.assertEqual([t["id"] for t in got], ["c", "b", "a"])
@@ -1288,12 +1337,12 @@ class VoiceCreateTests(unittest.TestCase):
         finally:
             server.DASH_DOMAINS = saved
 
-    def test_token_dropped_rather_than_overflowing_the_title(self):
+    def test_domain_survives_a_full_length_title(self):
         title = "x" * 396          # 396 + len(" @domain:eng")=12 -> 408 > 400
         _, _, args = self._capture_argv(
             {"title": title, "priority": 2, "domain": "eng",
              "reason": "", "description": "", "deadline": None})
-        self.assertEqual(args[-1], title)
+        self.assertEqual(args[-1], title + " @domain:eng")
 
     def test_pt_failure_is_reported_not_swallowed(self):
         real = server.pt_exec

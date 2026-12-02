@@ -70,6 +70,7 @@
 set -euo pipefail
 
 MODE=full
+if (( $# > 1 )); then echo "usage: ptask-restore-verify.sh [--replica-only]" >&2; exit 64; fi
 case "${1:-}" in
     "") ;;
     --replica-only) MODE=replica ;;
@@ -193,20 +194,9 @@ say() { echo "ptask-restore-verify: $*"; }
 fail() { echo "ptask-restore-verify: FAIL — $*" >&2; }
 die() { fail "$@"; exit 1; }
 
-LIVE="file:$DB?mode=ro"
+LIVE=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro")' "$DB")
 
-# "count|settled_jd|settled_iso": COUNT(*) and the newest task write at least
-# LAG_MIN minutes old (as a Julian day, and readable; 0/none when there is
-# none). Scoring does not touch updated_at, so only real mutations move it.
-task_stats() {
-    sqlite3 "$1" "SELECT COUNT(*), COALESCE(MAX(s), 0),
-        COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', MAX(s)), 'none')
-        FROM (SELECT CASE WHEN julianday(updated_at) <= julianday('now', '-$LAG_MIN minutes')
-              THEN julianday(updated_at) END AS s FROM tasks);"
-}
-
-live_stats=$(task_stats "$LIVE") || die "cannot read live DB $DB"
-IFS='|' read -r live_count live_settled live_settled_iso <<<"$live_stats"
+live_count=$(sqlite3 "$LIVE" "SELECT COUNT(*) FROM tasks") || die "cannot read live DB $DB"
 live_bytes=$(sqlite3 "$LIVE" \
     "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size();") \
     || die "cannot read live DB size $DB"
@@ -218,43 +208,48 @@ floor=$(( live_bytes * FLOOR_PCT / 100 ))
 
 # ---- 1. Litestream restore drill ----------------------------------------
 check_replica() {
-    local ic stats count settled settled_iso after live_after live_settled_after lo hi
-    local need need_iso
+    local ic count live_after lo hi missing
     command -v litestream >/dev/null || { fail "litestream binary not on PATH"; return 1; }
+    # Capture a compact manifest before the restore. The comparison below
+    # ignores entries edited or deleted while the restore was running.
+    python3 - "$SCRATCH/settled.db" "$LIVE" "$LAG_MIN" <<'PY' || { fail "cannot snapshot settled tasks"; return 1; }
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], uri=True) as c:
+    c.execute("ATTACH DATABASE ? AS live", (sys.argv[2],))
+    c.execute("""CREATE TABLE settled AS SELECT id, updated_at, status FROM live.tasks
+                 WHERE julianday(updated_at) <= julianday('now', ?)""", (f"-{sys.argv[3]} minutes",))
+PY
     timeout -k 10 "$RESTORE_TIMEOUT" litestream restore -config "$LS_CONFIG" -o "$SCRATCH/restored.db" "$DB" \
         || { fail "litestream restore failed or ran past ${RESTORE_TIMEOUT}s"; return 1; }
     ic=$(sqlite3 "$SCRATCH/restored.db" "PRAGMA integrity_check;") \
         || { fail "litestream restore is unreadable"; return 1; }
     [ "$ic" = "ok" ] || { fail "litestream restore integrity_check: $ic"; return 1; }
-    stats=$(task_stats "$SCRATCH/restored.db") \
+    count=$(sqlite3 "$SCRATCH/restored.db" "SELECT COUNT(*) FROM tasks") \
         || { fail "litestream restore has no readable tasks table"; return 1; }
-    IFS='|' read -r count settled settled_iso <<<"$stats"
-    # Bracket the restore with live reads from before and after it: rows
-    # created or deleted while the drill runs widen the count band instead
-    # of failing it, so the slack only has to cover replication lag.
-    after=$(task_stats "$LIVE") || { fail "cannot re-read live DB $DB"; return 1; }
-    IFS='|' read -r live_after live_settled_after _ <<<"$after"
+    live_after=$(sqlite3 "$LIVE" "SELECT COUNT(*) FROM tasks") || { fail "cannot re-read live DB $DB"; return 1; }
     lo=$(( (live_count < live_after ? live_count : live_after) - COUNT_SLACK ))
     hi=$(( (live_count > live_after ? live_count : live_after) + COUNT_SLACK ))
     if [ "$count" -lt "$lo" ] || [ "$count" -gt "$hi" ]; then
         fail "litestream restore holds $count tasks vs live $live_count..$live_after (±$COUNT_SLACK) — replica diverged"
         return 1
     fi
-    # The replica must hold the newest settled write live had both before
-    # and after the restore: the smaller of the two reads. A hard delete of
-    # live's newest settled row while the restore runs (replicated, so gone
-    # from the restore too) lowers the second read and must not look like a
-    # stall.
-    need=$live_settled need_iso=$live_settled_iso
-    if awk -v a="$live_settled_after" -v b="$live_settled" 'BEGIN { exit !(a < b) }'; then
-        need=$live_settled_after
-        need_iso=${after##*|}
-    fi
-    if awk -v r="$settled" -v l="$need" 'BEGIN { exit !(r < l) }'; then
-        fail "litestream restore lacks task writes older than ${LAG_MIN}min: its newest is $settled_iso, live's $need_iso — replication stalled"
+    missing=$(python3 - "$SCRATCH/settled.db" "$LIVE" "$SCRATCH/restored.db" <<'PY'
+import sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(sys.argv[1], uri=True) as c:
+    c.execute("ATTACH DATABASE ? AS live", (sys.argv[2],))
+    c.execute("ATTACH DATABASE ? AS replica", (Path(sys.argv[3]).resolve().as_uri() + "?mode=ro",))
+    print(c.execute("""SELECT count(*) FROM settled s
+        JOIN live.tasks l ON l.id=s.id AND l.updated_at=s.updated_at AND l.status IS s.status
+        LEFT JOIN replica.tasks r ON r.id=s.id
+        WHERE r.id IS NULL OR r.updated_at IS NOT s.updated_at OR r.status IS NOT s.status""").fetchone()[0])
+PY
+    ) || { fail "cannot compare settled tasks"; return 1; }
+    if [ "$missing" -gt 0 ]; then
+        fail "litestream restore differs on $missing settled task(s) older than ${LAG_MIN}min — replication stalled"
         return 1
     fi
-    say "litestream ok (restored $count tasks, live $live_count; newest settled write $settled_iso)"
+    say "litestream ok (restored $count tasks, live $live_count; settled tasks match)"
 }
 
 # ---- 2. Nearby nightly freshness, size, integrity, content ---------------

@@ -333,18 +333,32 @@ pub fn list_with_filter_sorted(
     limit: usize,
     sort: SortKey,
 ) -> Result<Vec<Task>> {
+    let (from, bound) = filtered_from(filter_expr, status, priority_filter)?;
     let conn = db.get()?;
-    let mut sql = String::from(
-        // The filter DSL compiles `@label` / `#project` atoms to `x.labels` /
-        // `x.project` (see filter::to_sql), so the base query must join the
-        // pt_extensions compat view under alias `x`. LEFT JOIN keeps tasks with
-        // no extension row (e.g. pre-backfill legacy rows) visible for
-        // non-label/project filters.
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t LEFT JOIN pt_extensions x ON x.task_uuid = t.id",
-    );
+    read_task_rows(&conn, &from, &bound, sort, limit)
+}
+
+/// A page and the number of matches in the same SQLite snapshot.
+pub fn list_page(
+    db: &Db,
+    filter: Option<&crate::filter::Expr>,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<Task>, i64)> {
+    let (from, bound) = filtered_from(filter, status, None)?;
+    counted_task_rows(db, &from, &bound, limit)
+}
+
+fn filtered_from(
+    filter_expr: Option<&crate::filter::Expr>,
+    status: Option<&str>,
+    priority_filter: Option<i64>,
+) -> Result<(String, Vec<rusqlite::types::Value>)> {
+    let mut sql = String::from("FROM tasks t");
+    if filter_expr.is_some() {
+        // The DSL compiles label and project atoms against the extension view.
+        sql.push_str(" LEFT JOIN pt_extensions x ON x.task_uuid = t.id");
+    }
     let mut conds: Vec<String> = Vec::new();
     let mut bound: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -378,18 +392,49 @@ pub fn list_with_filter_sorted(
         sql.push_str(" WHERE ");
         sql.push_str(&conds.join(" AND "));
     }
-    sql.push_str(&format!(" ORDER BY {} LIMIT ?", sort.sql()));
-    bound.push(rusqlite::types::Value::Integer(limit as i64));
-    // Final placeholder index for LIMIT.
-    let limit_idx = bound.len();
-    sql = sql.replacen("LIMIT ?", &format!("LIMIT ?{}", limit_idx), 1);
+    Ok((sql, bound))
+}
 
-    let mut stmt = conn.prepare(&sql)?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        bound.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-    let rows = stmt.query_map(params_refs.as_slice(), row_to_task)?;
-    let out: Vec<Task> = rows.collect::<std::result::Result<_, _>>()?;
-    Ok(out)
+pub(crate) const TASK_COLUMNS: &str = "t.id,t.pt_id,t.title,t.description,t.priority,t.status_v2,
+    t.created_at,t.updated_at,t.deadline,t.source_type,t.ai_reasoning,t.kind,t.deliverable";
+
+fn read_task_rows(
+    conn: &rusqlite::Connection,
+    from: &str,
+    bound: &[rusqlite::types::Value],
+    sort: SortKey,
+    limit: usize,
+) -> Result<Vec<Task>> {
+    // The limit is a usize, and the order comes from SortKey's static SQL.
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS} {from} ORDER BY {} LIMIT {limit}",
+        sort.sql()
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bound), row_to_task)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn counted_task_rows(
+    db: &Db,
+    from: &str,
+    bound: &[rusqlite::types::Value],
+    limit: usize,
+) -> Result<(Vec<Task>, i64)> {
+    let mut conn = db.get()?;
+    let tx = conn.transaction()?;
+    let rows = read_task_rows(&tx, from, bound, SortKey::default(), limit)?;
+    let total = if rows.len() < limit {
+        rows.len() as i64
+    } else {
+        tx.query_row(
+            &format!("SELECT COUNT(*) {from}"),
+            rusqlite::params_from_iter(bound),
+            |r| r.get(0),
+        )?
+    };
+    tx.commit()?;
+    Ok((rows, total))
 }
 
 /// List tasks (optionally filtered by status + priority). Mirrors Python `get_tasks`.
@@ -425,23 +470,7 @@ pub fn list(
 
     let mut stmt = conn.prepare(&sql)?;
     let params_refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
-    let rows = stmt.query_map(params_refs.as_slice(), |r| {
-        Ok(Task {
-            id: r.get(0)?,
-            pt_id: r.get(1)?,
-            title: r.get(2)?,
-            description: r.get(3).unwrap_or_default(),
-            priority: r.get(4)?,
-            status: r.get(5)?,
-            created_at: r.get(6)?,
-            updated_at: r.get(7)?,
-            deadline: r.get(8)?,
-            source_type: r.get(9)?,
-            ai_reasoning: r.get(10).unwrap_or_default(),
-            kind: r.get(11).unwrap_or_else(|_| "ship".to_string()),
-            deliverable: r.get(12).unwrap_or_default(),
-        })
-    })?;
+    let rows = stmt.query_map(params_refs.as_slice(), row_to_task)?;
     let out: Vec<Task> = rows.collect::<std::result::Result<_, _>>()?;
     Ok(out)
 }
@@ -469,85 +498,14 @@ pub fn list_all(db: &Db) -> Result<Vec<Task>> {
 ///
 /// Returns the matched task, or an error describing zero / multiple matches.
 pub fn resolve(db: &Db, query: &str) -> Result<Task> {
-    let conn = db.get()?;
-    let q = query.trim();
-    // A blank query is the LIKE pattern "%%": it matched every open task,
-    // so `pt done ""` completed the only one.
-    if q.is_empty() {
-        return Err(crate::Error::Other("empty task query".into()));
-    }
-    let upper = q.to_ascii_uppercase();
+    resolve_scoped(db, query, LookupScope::Local)
+}
 
-    // PT-N exact match.
-    let pt_candidate: Option<String> = if upper.starts_with("PT-") {
-        Some(upper.clone())
-    } else if let Ok(n) = q.parse::<i64>() {
-        Some(format!("PT-{}", n))
-    } else {
-        None
-    };
-
-    if let Some(pt_id_str) = pt_candidate {
-        let row = conn.query_row(
-            "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-             FROM tasks t
-             WHERE t.pt_id = ?1",
-            [&pt_id_str],
-            row_to_task,
-        );
-        return match row {
-            Ok(t) => Ok(t),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(crate::Error::PtIdNotFound(
-                crate::text::one_line(&pt_id_str).into_owned(),
-            )),
-            Err(e) => Err(e.into()),
-        };
-    }
-
-    // Title substring search on pending tasks.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t
-         WHERE t.status_v2 NOT IN ('done','dismissed') AND lower(t.title) LIKE ?1 ESCAPE '\\'
-         ORDER BY {}",
-        SortKey::default().sql()
-    ))?;
-    let pat = format!("%{}%", crate::filter::escape_like(&q.to_ascii_lowercase()));
-    let rows: Vec<Task> = stmt
-        .query_map([&pat], row_to_task)?
-        .collect::<std::result::Result<_, _>>()?;
-
-    match rows.len() {
-        0 => Err(crate::Error::Other(format!(
-            "no pending task matching '{}'",
-            crate::text::one_line(query)
-        ))),
-        1 => Ok(rows.into_iter().next().unwrap()),
-        n => {
-            let titles: Vec<String> = rows
-                .into_iter()
-                .map(|t| {
-                    // One line per match: a newline in a title would
-                    // forge an entry (or a success line) in the error.
-                    format!(
-                        "  - {} {}",
-                        t.pt_id.as_deref().unwrap_or("(no PT-id)"),
-                        crate::text::one_line(&t.title)
-                    )
-                })
-                .collect();
-            Err(crate::Error::Other(format!(
-                "{} pending tasks match '{}':\n{}",
-                n,
-                crate::text::one_line(query),
-                titles.join("\n")
-            )))
-        }
-    }
+#[derive(Clone, Copy)]
+enum LookupScope {
+    Local,
+    Active,
+    All,
 }
 
 /// Resolve a task for server-side remote lookup/search.
@@ -563,6 +521,32 @@ pub fn resolve(db: &Db, query: &str) -> Result<Task> {
 ///
 /// Returns the matched task, or an error describing zero / multiple matches.
 pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Result<Task> {
+    resolve_scoped(
+        db,
+        query,
+        if include_terminal {
+            LookupScope::All
+        } else {
+            LookupScope::Active
+        },
+    )
+}
+
+/// Direct row lookup for sync, including legacy stores with non-UUID primary keys.
+pub fn task_by_uuid(db: &Db, uuid: &str) -> Result<Task> {
+    let conn = db.get()?;
+    task_by_uuid_in(&conn, uuid)
+}
+
+fn task_by_uuid_in(conn: &rusqlite::Connection, uuid: &str) -> Result<Task> {
+    Ok(conn.query_row(
+        &format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.id=?1"),
+        [uuid],
+        row_to_task,
+    )?)
+}
+
+fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
     let conn = db.get()?;
     let q = query.trim();
     if q.is_empty() {
@@ -577,21 +561,13 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
             _ => b.is_ascii_hexdigit(),
         })
     {
-        let row = conn.query_row(
-            "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-             FROM tasks t
-             WHERE t.id = ?1",
-            [&q.to_ascii_lowercase()],
-            row_to_task,
-        );
+        let row = task_by_uuid_in(&conn, &q.to_ascii_lowercase());
         return match row {
             Ok(t) => Ok(t),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
+            Err(crate::Error::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
                 Err(crate::Error::Other(format!("no task with uuid {}", q)))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         };
     }
     let upper = q.to_ascii_uppercase();
@@ -630,8 +606,10 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
          FROM tasks t
          WHERE lower(t.title) LIKE ?1 ESCAPE '\\'",
     );
-    if !include_terminal {
-        sql.push_str(" AND t.status NOT IN ('done', 'dismissed')");
+    match scope {
+        LookupScope::Local => sql.push_str(" AND t.status_v2 NOT IN ('done', 'dismissed')"),
+        LookupScope::Active => sql.push_str(" AND t.status NOT IN ('done', 'dismissed')"),
+        LookupScope::All => {}
     }
     sql.push_str(&format!(" ORDER BY {}", SortKey::default().sql()));
 
@@ -643,10 +621,10 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
 
     match rows.len() {
         0 => {
-            let scope = if include_terminal {
-                "task"
-            } else {
-                "active task"
+            let scope = match scope {
+                LookupScope::Local => "pending task",
+                LookupScope::Active => "active task",
+                LookupScope::All => "task",
             };
             Err(crate::Error::Other(format!(
                 "no {} matching '{}'",
@@ -669,8 +647,13 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
                 })
                 .collect();
             Err(crate::Error::Other(format!(
-                "{} tasks match '{}':\n{}",
+                "{} {}tasks match '{}':\n{}",
                 n,
+                if matches!(scope, LookupScope::Local) {
+                    "pending "
+                } else {
+                    ""
+                },
                 crate::text::one_line(query),
                 titles.join("\n")
             )))
@@ -706,10 +689,14 @@ pub fn fts_match_query(text: &str) -> Option<String> {
 
 /// Outcome of `mark_done`: either the task was completed, or it was
 /// recurring and the deadline was advanced in-place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum DoneOutcome {
+    #[serde(rename = "done")]
     Completed,
-    Advanced { next_deadline: String },
+    Advanced {
+        next_deadline: String,
+    },
 }
 
 struct RecurrenceRow {
@@ -1266,6 +1253,16 @@ pub fn update_deadline(
     deadline: Option<&str>,
     ctx: &EventCtx,
 ) -> Result<()> {
+    update_deadline_returning(db, task_uuid, deadline, ctx).map(|_| ())
+}
+
+/// Update a deadline and return the exact value committed by this writer.
+pub fn update_deadline_returning(
+    db: &Db,
+    task_uuid: &str,
+    deadline: Option<&str>,
+    ctx: &EventCtx,
+) -> Result<Option<String>> {
     // An empty or whitespace-only string means "clear", the same as `None`:
     // surfaces spell a clear differently (CLI `--deadline ''`, a JSON `""`
     // over /sync or MCP, a blanked dashboard field) and every one of them
@@ -1273,24 +1270,17 @@ pub fn update_deadline(
     // Normalising here keeps the recurring-task guard below correct for all
     // of them. Surrounding whitespace is trimmed off a real date too, and a
     // real date is stored in the canonical form (see normalize_when).
-    let deadline = deadline
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(normalize_when)
-        .transpose()?;
-    let deadline = deadline.as_deref();
+    let stored = normalized_deadline(deadline)?;
+    let deadline = stored.as_deref();
     let now = iso_now();
     let mut conn = db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-    let has_recurrence_table = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pt_recurrence'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0;
+    let has_recurrence_table = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pt_recurrence'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
     let has_recurrence = if has_recurrence_table {
         tx.query_row(
             "SELECT COUNT(*) FROM pt_recurrence WHERE task_uuid=?1",
@@ -1339,7 +1329,16 @@ pub fn update_deadline(
         &serde_json::json!({ "task_uuid": task_uuid, "deadline": deadline }),
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(stored)
+}
+
+/// The stored deadline for a supplied string. Blank and absent both mean clear.
+pub fn normalized_deadline(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(normalize_when)
+        .transpose()
 }
 
 /// Delete a task (and any side-table rows via ON DELETE CASCADE). The row
@@ -2572,7 +2571,7 @@ pub fn load_detail(db: &Db, task_uuid: &str) -> Result<TaskDetail> {
     })
 }
 
-fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+pub(crate) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: r.get(0)?,
         pt_id: r.get(1)?,

@@ -21,7 +21,14 @@ ln -sfn "$modules" "$here/node_modules"
 # Serve a copy: the live DB is opened read-only anyway, but a copy keeps a
 # concurrent writer from changing the board mid-assertion.
 src="${PTASK_DB:-$HOME/puretensor-tasks/tasks.db}"
-cp "$src" "$workdir/tasks.db"
+python3 - "$src" "$workdir/tasks.db" <<'PY'
+import sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+with closing(sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)) as live:
+    with closing(sqlite3.connect(sys.argv[2])) as snapshot:
+        live.backup(snapshot)
+PY
 
 PTASK_DB="$workdir/tasks.db" \
 PTASK_DASH_BIND="127.0.0.1:$port" \

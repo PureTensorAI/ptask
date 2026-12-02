@@ -13,8 +13,6 @@ use ptask_core::{Db, Task, tasks, views};
 use ratatui::DefaultTerminal;
 use ratatui::widgets::ListState;
 
-const TUI_TASK_LIMIT: usize = 1000;
-
 /// Attribution for TUI-initiated mutations (the operator at the keyboard).
 fn tui_ctx() -> ptask_core::event_log::EventCtx {
     ptask_core::event_log::EventCtx {
@@ -126,9 +124,12 @@ pub enum Confirm {
 
 impl App {
     pub fn new(db: Db) -> Result<Self> {
-        let tasks = tasks::list_with_filter(&db, None, Some("pending"), None, TUI_TASK_LIMIT)
+        let tasks = tasks::list_with_filter(&db, None, Some("pending"), None, usize::MAX)
             .context("loading initial task list")?;
-        let saved_views = views::list(&db).unwrap_or_default();
+        let (saved_views, status_msg) = match views::list(&db) {
+            Ok(v) => (v, format!("pt {} — TUI", ptask_core::VERSION)),
+            Err(e) => (Vec::new(), format!("loading saved views failed: {e}")),
+        };
         let mut list_state = ListState::default();
         if !tasks.is_empty() {
             list_state.select(Some(0));
@@ -138,7 +139,7 @@ impl App {
             db,
             tasks,
             list_state,
-            status_msg: format!("pt {} — TUI", ptask_core::VERSION),
+            status_msg,
             quit: false,
             pending_g: false,
             viewport_rows: 20,
@@ -173,7 +174,7 @@ impl App {
     }
 
     /// Recompute `filtered` from `filter_query`. Empty query → identity;
-    /// otherwise nucleo fuzzy score against `PT-N title #project @labels`.
+    /// otherwise nucleo fuzzy score against the task handle and title.
     pub fn apply_filter(&mut self) {
         if self.filter_query.is_empty() {
             self.filtered = (0..self.tasks.len()).collect();
@@ -242,7 +243,7 @@ impl App {
     pub fn reload(&mut self) -> Result<()> {
         self.tasks = match &self.view {
             ViewSel::Pending => {
-                tasks::list_with_filter(&self.db, None, Some("pending"), None, TUI_TASK_LIMIT)
+                tasks::list_with_filter(&self.db, None, Some("pending"), None, usize::MAX)
                     .context("reloading pending list")?
             }
             ViewSel::Saved { dsl, .. } => {
@@ -250,14 +251,8 @@ impl App {
                     .map_err(|e| anyhow::anyhow!("saved view DSL parse failed: {}", e))?;
                 // Open tasks only, like the pending list and the bot: the DSL
                 // has no status predicate, so done/dismissed rows crowded in.
-                tasks::list_with_filter(
-                    &self.db,
-                    Some(&expr),
-                    Some("pending"),
-                    None,
-                    TUI_TASK_LIMIT,
-                )
-                .context("reloading saved view")?
+                tasks::list_with_filter(&self.db, Some(&expr), Some("pending"), None, usize::MAX)
+                    .context("reloading saved view")?
             }
         };
         self.apply_filter();
@@ -274,8 +269,12 @@ impl App {
     /// status message.
     pub fn action_cycle_view(&mut self) {
         // Always re-read saved views so newly-saved ones from the CLI surface.
-        if let Ok(v) = views::list(&self.db) {
-            self.saved_views = v;
+        match views::list(&self.db) {
+            Ok(v) => self.saved_views = v,
+            Err(e) => {
+                self.status_msg = format!("loading saved views failed: {e}");
+                return;
+            }
         }
         if self.saved_views.is_empty() {
             self.status_msg = "no saved views — use `pt view save NAME 'DSL'`".into();
@@ -689,6 +688,30 @@ mod tests {
             .unwrap();
         }
         (dir, Db::open(&path).unwrap())
+    }
+
+    #[test]
+    fn fuzzy_search_covers_the_board_and_view_failures_remain_visible() {
+        let (_dir, db) = fresh_db();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+              INSERT INTO tasks(id,title,priority,created_at,updated_at)
+              SELECT 'row-'||n,CASE n WHEN 1001 THEN 'needle' ELSE 'other' END,
+              CASE n WHEN 1001 THEN 1 ELSE 5 END,datetime('now'),datetime('now') FROM seq;
+              ALTER TABLE pt_views RENAME TO unavailable_views",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut app = App::new(db).unwrap();
+        assert!(app.status_msg.contains("loading saved views failed"));
+        app.action_cycle_view();
+        assert!(app.status_msg.contains("loading saved views failed"));
+        app.filter_query = "needle".into();
+        app.reload().unwrap();
+        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.tasks[app.visible()[0]].title, "needle");
     }
 
     #[test]

@@ -94,6 +94,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import closing
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -247,7 +248,7 @@ TASK_COLS = [
     "ai_reasoning", "project",
 ]
 
-_ID_RE = re.compile(r"^(PT-\d+|[0-9a-fA-F-]{8,36})$")
+_ID_RE = re.compile(r"(?:PT-[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\Z")
 _AP_ID_RE = re.compile(r"^AP-[0-9]+$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 APPROVAL_STATUSES = frozenset({
@@ -356,7 +357,7 @@ def host_allowed(value: str | None, extra=None) -> bool:
 # --------------------------------------------------------------------------- db
 def connect():
     """Fresh read-only connection (cheap; safe for the threading server)."""
-    uri = "file:%s?mode=ro" % DB_PATH
+    uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=True)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=4000")
@@ -463,11 +464,16 @@ def _row_to_task(r: sqlite3.Row) -> dict:
 
 # ----------------------------------------------------------------------- query
 def q_tasks(status="pending", limit=500, order=None):
+    return q_task_page(status, limit, order)["tasks"]
+
+
+def q_task_page(status="pending", limit=500, order=None):
     order = order or TASK_ORDERS[DEFAULT_TASK_ORDER]
     con = connect()
     try:
+        con.execute("BEGIN")
         # pt_id (PT-N) lives in pt_extensions; it is the handle `pt done` accepts
-        # (the bare task UUID is NOT accepted by the CLI). LEFT JOIN so a missing
+        # and the dashboard displays. LEFT JOIN so a missing
         # extension row still returns the task.
         cols = ",".join("t." + c for c in TASK_COLS)
         order_q = ", ".join("t." + o.strip() for o in order.split(","))
@@ -481,7 +487,11 @@ def q_tasks(status="pending", limit=500, order=None):
         else:
             sql = base + f"WHERE t.status=? ORDER BY {order_q} LIMIT ?"
             rows = con.execute(sql, (status, limit)).fetchall()
-        return [_row_to_task(r) for r in rows]
+        total = len(rows)
+        if total == limit:
+            total = (con.execute("SELECT count(*) FROM tasks") if status == "all" else
+                     con.execute("SELECT count(*) FROM tasks WHERE status=?", (status,))).fetchone()[0]
+        return {"tasks": [_row_to_task(r) for r in rows], "total": total}
     finally:
         con.close()
 
@@ -674,12 +684,19 @@ def q_stats():
 
 def q_timeline():
     items = []
-    for t in q_tasks(status="pending", limit=2000):
-        if t["deadline_date"]:
+    with closing(connect()) as con:
+        rows = con.execute(f"""SELECT id, title, priority, priority_score, deadline FROM tasks
+                               WHERE status='pending' AND typeof(deadline)='text'
+                               ORDER BY {TASK_ORDERS[DEFAULT_TASK_ORDER]}""")
+        for row in rows:
+            deadline = _parse_deadline(row["deadline"])
+            if deadline is None:
+                continue
+            score = row["priority_score"]
             items.append({
-                "id": t["id"], "title": t["title"], "priority": t["priority"],
-                "priority_score": t["priority_score"],
-                "deadline_date": t["deadline_date"], "days_until": t["days_until"],
+                "id": row["id"], "title": row["title"], "priority": row["priority"],
+                "priority_score": round(score, 4) if isinstance(score, (int, float)) else 0.0,
+                "deadline_date": deadline[0], "days_until": deadline[1],
             })
     items.sort(key=lambda x: x["deadline_date"])
     return items
@@ -692,15 +709,17 @@ AGE_BUCKETS = [(0, 7, "0-7d"), (7, 30, "1-4w"), (30, 60, "1-2m"),
 def q_heatmap():
     """priority (5..1) x age-bucket matrix of pending-task counts."""
     grid = {p: {b[2]: 0 for b in AGE_BUCKETS} for p in range(5, 0, -1)}
-    for t in q_tasks(status="pending", limit=5000):
-        p = t["priority"]
-        age = t["age_days"]
-        if p not in grid or age is None:
-            continue
-        for lo, hi, label in AGE_BUCKETS:
-            if lo <= age < hi:
-                grid[p][label] += 1
-                break
+    with closing(connect()) as con:
+        for p, created in con.execute("""SELECT priority, created_at FROM tasks
+                                         WHERE status='pending' AND typeof(created_at)='text'"""):
+            age = _age_days(created)
+            if p not in grid or age is None:
+                continue
+            age = round(age, 1)
+            for lo, hi, label in AGE_BUCKETS:
+                if lo <= age < hi:
+                    grid[p][label] += 1
+                    break
     return {
         "buckets": [b[2] for b in AGE_BUCKETS],
         "rows": [{"priority": p, "cells": grid[p]} for p in range(5, 0, -1)],
@@ -739,15 +758,14 @@ def _event_dicts(rows):
 def q_task_ref(task_id: str) -> dict | None:
     """PT-N, title and status of one task in any status, by PT-N or uuid.
 
-    `pt rm` resolves a PT-N in any status but reads anything else as a title
-    substring of an open task, so a delete always hands it the PT-N.
+    The permanent-delete confirmation and receipt use the stable PT-N.
     """
     con = connect()
     try:
         r = con.execute(
             "SELECT id, pt_id, title, status_v2 AS status FROM tasks"
             " WHERE pt_id=? OR id=? LIMIT 1",
-            (task_id.upper(), task_id),
+            (task_id.upper(), task_id.lower()),
         ).fetchone()
         return dict(r) if r else None
     finally:
@@ -839,6 +857,11 @@ def build_add_args(body: dict) -> tuple[list[str] | None, str | None]:
     title = title.strip()
     if not (3 <= len(title) <= 400):
         return None, "title 3-400 chars"
+    domain = body.get("domain")
+    if domain is not None:
+        if not isinstance(domain, str) or not _DOMAIN_KEY_RE.fullmatch(domain) or domain == "all":
+            return None, "invalid domain key"
+        title += " @domain:" + domain
     args = ["add"]
     pri = body.get("priority")
     if pri is not None:
@@ -893,10 +916,9 @@ def build_edit_args(tid: str, body: dict) -> tuple[list[str] | None, str | None]
 
     Mirrors the Rust route's EditBody contract: title/description replace,
     deadline present-as-string sets / present-as-null clears / absent leaves
-    untouched, labels_add/labels_remove edit the label set. `priority` is NOT
-    handled here — `pt edit` has no priority flag, the route delegates it to
-    `pt priority` separately. Returns (None, None) when the body carries no
-    field this builder owns.
+    untouched, labels_add/labels_remove edit the label set. The route adds a
+    validated priority to a combined edit or dispatches a priority-only change.
+    Returns (None, None) when the body carries no field this builder owns.
     """
     args = ["edit", tid]  # flags follow the id; a `--` here would make them positional
     title = body.get("title")
@@ -1308,11 +1330,8 @@ def voice_create_task(fields: dict, transcript: str) -> tuple[bool, dict]:
     """
     title = (fields.get("title") or "").strip()
     dom = fields.get("domain")
-    if dom in allowed_voice_domains():
-        tok = f" @domain:{dom}"
-        if len(title) + len(tok) <= 400:
-            title += tok
-    body = {"title": title, "priority": fields.get("priority"),
+    body = {"title": title, "domain": dom if dom in allowed_voice_domains() else None,
+            "priority": fields.get("priority"),
             "description": fields.get("description") or None,
             "deadline": fields.get("deadline") or None}
     args, err = build_add_args({k: v for k, v in body.items() if v is not None})
@@ -1587,14 +1606,13 @@ class Handler(BaseHTTPRequestHandler):
                 order_key = (qs.get("order", [DEFAULT_TASK_ORDER])[0])
                 if order_key not in TASK_ORDERS:
                     raise ValueError("order must be one of: " + ", ".join(sorted(TASK_ORDERS)))
-                return self._json({"tasks": q_tasks(status=status, limit=limit,
-                                                    order=TASK_ORDERS[order_key])})
+                return self._json(q_task_page(status=status, limit=limit, order=TASK_ORDERS[order_key]))
             if path == "/api/closed":
                 limit = parse_limit(qs.get("limit", ["100"])[0], 100, 500)
                 return self._json({"tasks": q_closed(limit=limit)})
             if path == "/api/critical":
                 limit = parse_limit(qs.get("limit", ["12"])[0], 12, 100)
-                return self._json({"tasks": q_tasks(status="pending", limit=limit)})
+                return self._json(q_task_page(status="pending", limit=limit))
             if path == "/api/timeline":
                 return self._json({"items": q_timeline()})
             if path == "/api/heatmap":
@@ -1613,20 +1631,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(data)
             if path == "/api/stream":
                 return self._stream()
-            m = re.match(r"^/api/tasks/([^/]+)/notes$", path)
+            m = re.fullmatch(r"/api/tasks/([^/]+)/(notes|events)", path)
             if m:
-                task_uuid = m.group(1)
-                if not _ID_RE.match(task_uuid):
+                handle, trail = m.groups()
+                if not _ID_RE.fullmatch(handle):
                     return self._json({"error": "bad id"}, 400)
-                limit = parse_limit(qs.get("limit", ["100"])[0], 100, 200)
-                return self._json({"events": q_task_notes(task_uuid, limit=limit)})
-            m = re.match(r"^/api/tasks/([^/]+)/events$", path)
-            if m:
-                task_uuid = m.group(1)
-                if not _ID_RE.match(task_uuid):
-                    return self._json({"error": "bad id"}, 400)
-                limit = parse_limit(qs.get("limit", ["60"])[0], 60, 200)
-                return self._json({"events": q_task_events(task_uuid, limit=limit)})
+                default = 100 if trail == "notes" else 60
+                limit = parse_limit(qs.get("limit", [str(default)])[0], default, 200)
+                task_uuid = handle.lower()
+                if handle.startswith("PT-"):
+                    task = q_task_ref(handle)
+                    if task is None:
+                        return self._json({"error": f"no task {handle}"}, 404)
+                    task_uuid = task["id"]
+                read = q_task_notes if trail == "notes" else q_task_events
+                return self._json({"events": read(task_uuid, limit=limit)})
             if path == "/version":
                 return self._json({"version": VERSION})
             return self._serve_static(path)
@@ -1808,17 +1827,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "priority must be an integer 1..5"}, 400)
             if args is None and level is None:
                 return self._json({"error": "no fields to edit"}, 400)
-            ok, msgs = True, []
-            if args is not None:
-                ok1, msg1 = pt_exec(args)
-                if not ok1:
-                    return self._json({"ok": False, "message": msg1}, 500)
-                ok, msgs = ok and ok1, msgs + [msg1]
-            if level is not None:
-                ok2, msg2 = pt_exec(["priority", "--", tid, str(level)])
-                ok, msgs = ok and ok2, msgs + [msg2]
-            return self._json({"ok": ok, "message": " · ".join(m for m in msgs if m)},
-                              200 if ok else 500)
+            if args is None:
+                args = ["priority", "--", tid, str(level)]
+            elif level is not None:
+                args.append(f"--priority={level}")
+            ok, msg = pt_exec(args)
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 500)
 
         if u.path == "/api/tasks":
             args, err = build_add_args(body)

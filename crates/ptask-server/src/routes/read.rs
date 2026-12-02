@@ -30,12 +30,14 @@ fn default_limit() -> usize {
 const MAX_NEXT_LIMIT: usize = 500;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NextParams {
     #[serde(default = "default_limit")]
     limit: usize,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListParams {
     /// Filter DSL expression (same grammar as `pt list`). Optional.
     filter: Option<String>,
@@ -51,6 +53,7 @@ fn default_list_status() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResolveParams {
     query: String,
     #[serde(default)]
@@ -86,10 +89,17 @@ async fn list(
         } else {
             Some(params.status.as_str())
         };
-        match ptask_core::tasks::list_with_filter(&state.db, expr.as_ref(), status, None, limit) {
-            Ok(tasks) => Json(serde_json::json!({ "tasks": tasks })).into_response(),
+        match ptask_core::tasks::list_page(&state.db, expr.as_ref(), status, limit) {
+            Ok((tasks, total)) => {
+                Json(serde_json::json!({ "count": tasks.len(), "total": total, "tasks": tasks }))
+                    .into_response()
+            }
             Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                if matches!(e, ptask_core::Error::InvalidStatus(_)) {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
                 Json(serde_json::json!({"error": e.to_string()})),
             )
                 .into_response(),
@@ -110,8 +120,11 @@ async fn next(
             return resp;
         }
         let limit = params.limit.clamp(1, MAX_NEXT_LIMIT);
-        match ptask_core::dag::next_ready(&state.db, limit) {
-            Ok(tasks) => Json(serde_json::json!({ "tasks": tasks })).into_response(),
+        match ptask_core::dag::next_page(&state.db, limit) {
+            Ok((tasks, total)) => {
+                Json(serde_json::json!({ "count": tasks.len(), "total": total, "tasks": tasks }))
+                    .into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("{e}") })),

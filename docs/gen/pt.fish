@@ -137,6 +137,7 @@ never\t''"
 complete -c pt -n "__fish_pt_using_subcommand priority" -l json -d 'Emit machine-readable JSON instead of human text (task-facing verbs)'
 complete -c pt -n "__fish_pt_using_subcommand priority" -l no-color -d 'Plain output — shorthand for `--color never`'
 complete -c pt -n "__fish_pt_using_subcommand priority" -s h -l help -d 'Print help'
+complete -c pt -n "__fish_pt_using_subcommand edit" -l priority -d 'Set priority (1..=5 or a named level) in the same edit' -r
 complete -c pt -n "__fish_pt_using_subcommand edit" -l deadline -d 'Set deadline to an ISO date/datetime, e.g. 2026-06-16' -r
 complete -c pt -n "__fish_pt_using_subcommand edit" -l title -d 'Replace the title' -r
 complete -c pt -n "__fish_pt_using_subcommand edit" -l desc -d 'Replace the description' -r

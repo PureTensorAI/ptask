@@ -23,6 +23,7 @@ await page.waitForFunction(() => document.querySelector('#brandTitle')?.textCont
   .catch(() => fail('header brand did not become ALAN'));
 await page.waitForSelector('#crit .ccard', { timeout: 15000 });
 boardUp = true;
+eq(await page.locator('#board-scope').isVisible(), false, 'complete board has no scope notice');
 
 eq(await page.$eval('#brandTitle', (e) => e.textContent.trim()), 'ALAN', 'header brand');
 if (!(await page.title()).includes('ALAN')) fail('document.title does not carry the brand');
@@ -73,6 +74,33 @@ const body = await page.evaluate(() => document.body.innerText);
 if (/\bENG\b|\bMGMT\b|Engineering|Management/.test(body)) fail('ENG/MGMT vocabulary leaked into a configured-domains instance');
 
 await page.screenshot({ path: SHOT, fullPage: true });
+eq(await page.locator('#c-create').innerText(), 'Create task', 'create action');
+const fullTitle = 'x'.repeat(400);
+await page.fill('#c-title', fullTitle);
+await page.click('#c-dom [data-v="bretalon"]');
+const created = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/tasks');
+await page.click('#c-create');
+eq((await (await created).json()).ok, true, 'creation accepted');
+const rows = (await (await page.request.get(BASE+'/api/tasks?limit=50')).json()).tasks;
+eq(rows.find(t => t.title === fullTitle)?.labels, ['domain:bretalon'], 'explicit domain at title limit');
+await page.waitForSelector('#compose', {state:'hidden'});
+await page.keyboard.press('j');
+await page.keyboard.press('e');
+eq(await page.locator('#c-create').innerText(), 'Save changes', 'edit action');
+await page.fill('#c-title', 'Only the title changed');
+const edited = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/edit'));
+await page.click('#c-create');
+eq((await edited).request().postDataJSON(), {title:'Only the title changed'}, 'minimal edit');
+// A short page with a larger matching total must never announce that a domain is clear.
+await page.route('**/api/tasks?status=pending&limit=5000', async route => {
+  const response = await route.fetch(), data = await response.json();
+  await route.fulfill({response, json:{tasks:data.tasks.slice(0, 1), total:data.total}});
+});
+await page.reload({waitUntil:'domcontentloaded'});
+await page.waitForSelector('#board-scope');
+if (!(await page.locator('#board-scope').innerText()).includes('first 1 of 3')) fail('partial board count missing');
+await page.click('#domains [data-d="eaglestone"]');
+if (!(await page.locator('#crit').innerText()).includes('among loaded tasks')) fail('empty domain claims completeness');
 if (consoleErrors.length) fail('console errors: ' + consoleErrors.join(' | '));
 await browser.close();
 console.log(process.exitCode ? 'domains-e2e: FAIL' : 'domains-e2e: PASS (' + SHOT + ')');

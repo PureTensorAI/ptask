@@ -16,7 +16,7 @@ fi
 
 # This is intentionally first: `cargo clippy` without --locked would otherwise
 # rewrite stale workspace package stamps and hide the repository defect.
-cargo metadata --locked --no-deps --format-version 1 >/dev/null
+cargo metadata --locked --format-version 1 >/dev/null
 
 dependency_count=$(grep -Ec '^ptask-(core|tui|server|bot|distill|notify)[[:space:]]*=.*version = "' Cargo.toml || test $? -eq 1)
 matching_dependencies=$(grep -Ec "^ptask-(core|tui|server|bot|distill|notify)[[:space:]]*=.*version = \"${version}\"" Cargo.toml || test $? -eq 1)

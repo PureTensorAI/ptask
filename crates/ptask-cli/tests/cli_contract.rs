@@ -13,6 +13,41 @@ fn titles(rows: &serde_json::Value) -> Vec<String> {
 }
 
 #[test]
+fn bulk_covers_every_match_and_unblocks_a_reverse_order_chain() {
+    let pt = Pt::new();
+    assert!(!pt.run(&["bulk", "p2"]).status.success());
+    for p in 1..=4 {
+        pt.ok(&["add", "--priority", &p.to_string(), &format!("link {p}")]);
+        if p > 1 {
+            pt.ok(&[
+                "depend",
+                &format!("PT-{p}"),
+                "--on",
+                &format!("PT-{}", p - 1),
+            ]);
+        }
+    }
+    let result = pt.json(&["bulk", "search: link", "--done"]);
+    assert_eq!(result["failures"], serde_json::json!([]));
+    assert_eq!(
+        pt.json(&["list", "-s", "done"]).as_array().unwrap().len(),
+        4
+    );
+    let db = ptask_core::Db::open(pt.dir.path().join("tasks.db")).unwrap();
+    db.with_conn(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<10001)
+        INSERT INTO tasks(id,title,priority,created_at,updated_at)
+        SELECT 'bulk-'||n,'large board',2,datetime('now'),datetime('now') FROM seq",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let result = pt.json(&["bulk", "p2", "--set-priority", "3", "--dry-run"]);
+    assert_eq!(result["matched"].as_array().unwrap().len(), 10001);
+}
+
+#[test]
 fn saved_view_shows_open_tasks_by_default() {
     let pt = Pt::new();
     for i in 0..22 {
@@ -228,6 +263,33 @@ fn json_flag_is_honoured_by_bulk_review_view_delegate() {
 }
 
 #[test]
+fn remote_recurring_completion_replays_its_original_receipt() {
+    let pt = Pt::new();
+    pt.ok(&["add", "check export every day"]);
+    let srv = pt.serve();
+    let done = |key: &str| {
+        pt.json(&[
+            "--idempotency-key",
+            key,
+            "remote",
+            "done",
+            "PT-1",
+            "--url",
+            &srv.url,
+        ])
+    };
+    let first = done("occurrence-one");
+    assert_eq!(first["action"], "done");
+    assert_eq!(first["status"], "advanced");
+    let second = done("occurrence-two");
+    assert_ne!(second["next_deadline"], first["next_deadline"]);
+    assert_eq!(done("occurrence-one"), first);
+    let current = pt.json(&["remote", "show", "PT-1", "--url", &srv.url]);
+    assert_eq!(current["deadline"], second["next_deadline"]);
+    assert_ne!(current["status"], "done");
+}
+
+#[test]
 fn json_flag_is_honoured_by_remote_verbs() {
     let pt = Pt::new();
     pt.ok(&["add", "--raw", "Blocker task"]); // PT-1
@@ -240,6 +302,16 @@ fn json_flag_is_honoured_by_remote_verbs() {
         pt.json(&full)
     };
 
+    let from_env = pt
+        .command("test", &["--json", "remote", "version"])
+        .env("PTASK_SYNC_URL", url)
+        .output()
+        .unwrap();
+    assert!(from_env.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&from_env.stdout).unwrap()["in_sync"],
+        true
+    );
     let added = remote(&["add", "Remote chore p4"]);
     assert_eq!(added["pt_id"], "PT-2", "{added:#}");
     assert_eq!(remote(&["list"]).as_array().unwrap().len(), 2);
@@ -247,6 +319,23 @@ fn json_flag_is_honoured_by_remote_verbs() {
     assert_eq!(remote(&["priority", "PT-2", "critical"])["priority"], 5);
     let edited = remote(&["edit", "PT-2", "--deadline", "2031-01-01"]);
     assert_eq!(edited["deadline"], "2031-01-01", "{edited:#}");
+    for input in [" 2031-01-01T11:10:09 ", "2031-01-01T11:10:09+08:00", "  "] {
+        let change = remote(&["edit", "PT-2", "--deadline", input]);
+        assert_eq!(change["deadline"], remote(&["show", "PT-2"])["deadline"]);
+    }
+    let bad = pt.run(&[
+        "remote",
+        "edit",
+        "PT-2",
+        "--title",
+        "unexpected",
+        "--deadline",
+        "0000-01-01",
+        "--url",
+        url,
+    ]);
+    assert!(!bad.status.success());
+    assert_eq!(remote(&["show", "PT-2"])["title"], added["title"]);
     assert_eq!(remote(&["start", "PT-2"])["pt_id"], "PT-2");
     assert_eq!(remote(&["depend", "PT-2", "--on", "PT-1"])["on"], "PT-1");
     assert_eq!(
@@ -254,8 +343,12 @@ fn json_flag_is_honoured_by_remote_verbs() {
         "PT-2"
     );
     assert_eq!(remote(&["next"]).as_array().unwrap().len(), 2);
-    assert_eq!(remote(&["done", "PT-2"])["pt_id"], "PT-2");
-    assert_eq!(remote(&["reopen", "PT-2"])["pt_id"], "PT-2");
+    let closed = remote(&["done", "PT-2"]);
+    assert_eq!(closed["pt_id"], "PT-2");
+    assert_eq!(closed["status"], "done");
+    let reopened = remote(&["reopen", "PT-2"]);
+    assert_eq!(reopened["status"], "pending");
+    assert_eq!(reopened["status_v2"], remote(&["show", "PT-2"])["status"]);
     assert_eq!(remote(&["snooze", "PT-2", "2031-02-01"])["pt_id"], "PT-2");
     assert_eq!(remote(&["dismiss", "PT-2"])["status"], "dismissed");
     assert_eq!(remote(&["rm", "PT-2", "--yes"])["deleted"], true);

@@ -3,7 +3,7 @@
 //! Request:
 //!   {
 //!     "sync_token": "<opaque integer string>",   // "*" or absent = full sync
-//!     "resource_types": ["tasks"],               // optional; currently advisory
+//!     "resource_types": ["tasks"],               // or ["mapped_tasks"] for command readback
 //!     "commands": [
 //!       { "type": "task_create",
 //!         "uuid": "<idempotency-key>",
@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::post;
 use ptask_core::event_log;
 use ptask_core::event_log::EventCtx;
-use ptask_core::tasks::{self, DoneOutcome};
+use ptask_core::tasks::{self, DoneOutcome, task_by_uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,20 +49,22 @@ pub fn router() -> Router<AppState> {
 pub struct SyncReq {
     #[serde(default)]
     pub sync_token: Option<String>,
-    /// Advisory only in v0.3.4 — accepted to match the Todoist shape so
-    /// future client code doesn't have to be rewritten when we honour it.
+    /// An exclusive "mapped_tasks" request reads back only rows in temp_id_mapping.
+    /// Other resource lists retain the ordinary cursor-based sync behavior.
     #[serde(default)]
-    #[allow(dead_code)]
     pub resource_types: Vec<String>,
     #[serde(default)]
     pub commands: Vec<Command>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub struct Command {
     #[serde(rename = "type")]
     pub kind: String,
     pub uuid: String,
+    /// Snapshot precondition for a fresh completion, outside the durable command identity.
+    #[serde(default)]
+    pub observed_deadline: Option<String>,
     #[serde(default)]
     pub temp_id: Option<String>,
     #[serde(default)]
@@ -74,6 +76,8 @@ pub struct SyncResp {
     pub sync_token: String,
     pub resources: Resources,
     pub sync_status: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub completion_results: BTreeMap<String, DoneOutcome>,
     pub temp_id_mapping: BTreeMap<String, String>,
     /// Tombstones: task uuids deleted since the client's cursor. Empty on
     /// full sync (the full task set replaces client state wholesale).
@@ -199,7 +203,7 @@ enum CommandOutcome {
     /// The idempotency lookup itself failed — surface, never fall through.
     LookupFailed(String),
     /// Already executed; carries the replayed temp_id → task_uuid mapping.
-    Replayed(Option<(String, String)>),
+    Replayed(Option<(String, String)>, Option<DoneOutcome>),
     Applied {
         task_uuid: Option<String>,
         temp: Option<(String, String)>,
@@ -223,7 +227,7 @@ fn apply_one(state: &AppState, cmd: &Command, actor: &str) -> CommandOutcome {
     match prior_command(state, cmd, actor) {
         Ok(Prior::None) => {}
         Ok(Prior::Replay(event)) => {
-            return CommandOutcome::Replayed(replay_temp_mapping(cmd, &event));
+            return replay(cmd, &event);
         }
         Ok(Prior::Conflict(e)) => return CommandOutcome::Failed(e),
         Err(e) => {
@@ -249,7 +253,7 @@ fn apply_one(state: &AppState, cmd: &Command, actor: &str) -> CommandOutcome {
         // lookup too and commit first; this attempt then rolled back on
         // UNIQUE(pt_event_log.uuid). It was applied: answer as the replay.
         Err(e) => match prior_command(state, cmd, actor) {
-            Ok(Prior::Replay(event)) => CommandOutcome::Replayed(replay_temp_mapping(cmd, &event)),
+            Ok(Prior::Replay(event)) => replay(cmd, &event),
             _ => CommandOutcome::Failed(format!("{}", e)),
         },
     }
@@ -260,7 +264,12 @@ type DeltaRead =
     std::result::Result<(i64, Vec<tasks::Task>, Vec<String>), (&'static str, ptask_core::Error)>;
 
 /// The whole read half of a /sync response. Pure blocking SQLite.
-fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
+fn read_delta(
+    state: &AppState,
+    full_sync: bool,
+    since: i64,
+    mapped: Option<Vec<String>>,
+) -> DeltaRead {
     // Snapshot the cursor BEFORE reading the delta. Events committed by a
     // concurrent writer between these two reads are then re-delivered on the
     // next sync (at-least-once) instead of being skipped forever, which is
@@ -270,6 +279,9 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
     // client full-syncing against a briefly-erroring store would otherwise
     // read "no tasks" as truth and clear its local state.
     let new_cursor = event_log::current_cursor(&state.db).map_err(|e| ("cursor read", e))?;
+    if let Some(ids) = mapped {
+        return Ok((new_cursor, sync_rows(state, &ids)?, Vec::new()));
+    }
     if full_sync {
         let all = tasks::list_all(&state.db).map_err(|e| ("full-sync list", e))?;
         return Ok((new_cursor, all, Vec::new()));
@@ -278,8 +290,15 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
         event_log::changed_task_uuids_since(&state.db, since).map_err(|e| ("delta read", e))?;
     let deleted =
         event_log::deleted_task_uuids_since(&state.db, since).map_err(|e| ("tombstone read", e))?;
-    let mut rows = Vec::new();
-    for u in &delta_uuids {
+    Ok((new_cursor, sync_rows(state, &delta_uuids)?, deleted))
+}
+
+fn sync_rows(
+    state: &AppState,
+    ids: &[String],
+) -> Result<Vec<tasks::Task>, (&'static str, ptask_core::Error)> {
+    let mut rows = Vec::with_capacity(ids.len());
+    for u in ids {
         // Missing rows are delivered as tombstones. Any other read failure
         // must abort the response so its cursor cannot hide an unread update.
         match task_by_uuid(&state.db, u) {
@@ -288,7 +307,7 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
             Err(e) => return Err(("delta task read", e)),
         }
     }
-    Ok((new_cursor, rows, deleted))
+    Ok(rows)
 }
 
 /// The auth token lookup is itself a SQLite read, so it belongs on the
@@ -308,6 +327,36 @@ fn authenticate_writer(
 
 /// Upper bound on commands per /sync request (413 beyond).
 pub const MAX_SYNC_COMMANDS: usize = 200;
+
+// Both response maps have one slot per key. Check collisions before a
+// command commits a result the client cannot distinguish from another.
+fn validate_batch_keys(commands: &[Command]) -> Result<(), &'static str> {
+    let mut by_uuid = BTreeMap::new();
+    let mut creates = BTreeMap::new();
+    for cmd in commands {
+        if cmd.observed_deadline.is_some() && cmd.kind != "task_done" {
+            return Err("observed_deadline is only valid for task_done");
+        }
+        if cmd.uuid.trim().is_empty() {
+            return Err("command uuid must not be blank");
+        }
+        if by_uuid
+            .insert(&cmd.uuid, cmd)
+            .is_some_and(|prior| prior != cmd)
+        {
+            return Err("batch reuses a command uuid with different arguments");
+        }
+        if cmd.kind == "task_create"
+            && let Some(temp) = &cmd.temp_id
+            && creates
+                .insert(temp, &cmd.uuid)
+                .is_some_and(|prior| prior != &cmd.uuid)
+        {
+            return Err("batch reuses a temp_id for different task creates");
+        }
+    }
+    Ok(())
+}
 
 fn sync_task_aborted(stage: &str) -> axum::response::Response {
     warn!(target: "ptask::sync", stage, "sync blocking task aborted");
@@ -346,8 +395,29 @@ async fn sync(
         )
             .into_response();
     }
+    let since = match req.sync_token.as_deref() {
+        None | Some("*" | "") => 0,
+        Some(token) => match token.parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid sync_token"})),
+                )
+                    .into_response();
+            }
+        },
+    };
+    if let Err(message) = validate_batch_keys(&req.commands) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": message})),
+        )
+            .into_response();
+    }
     let mut status: BTreeMap<String, Value> = BTreeMap::new();
     let mut temp_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut completion_results = BTreeMap::new();
     // Priority, deadline and reopen feed the composite score. Rescore once
     // after the batch (parity with local `pt priority`/`edit`/`reopen`), not
     // once per command: each pass rewrites every active row under the write
@@ -404,13 +474,22 @@ async fn sync(
             CommandOutcome::LookupFailed(e) | CommandOutcome::Failed(e) => {
                 status.insert(cmd_uuid, serde_json::json!({ "error": e }));
             }
-            CommandOutcome::Replayed(temp) => {
+            CommandOutcome::Replayed(temp, receipt) => {
+                if let Some(result) = receipt {
+                    completion_results.insert(cmd_uuid.clone(), result);
+                }
                 if let Some((temp_id, task_uuid)) = temp {
                     temp_map.insert(temp_id, task_uuid);
                 }
                 status.insert(cmd_uuid, Value::String("ok".into()));
             }
-            CommandOutcome::Applied { temp, .. } => {
+            CommandOutcome::Applied { temp, payload, .. } => {
+                if let Some(result) = completion_receipt(
+                    &payload.event_type,
+                    payload.payload.get("next_deadline").and_then(Value::as_str),
+                ) {
+                    completion_results.insert(cmd_uuid.clone(), result);
+                }
                 if let Some((temp_id, tu)) = temp {
                     temp_map.insert(temp_id, tu);
                 }
@@ -431,16 +510,20 @@ async fn sync(
 
     // Delta: tasks touched since the supplied cursor. Full-sync sentinel "*"
     // or a missing/zero token returns everything.
-    let (full_sync, since): (bool, i64) = match req.sync_token.as_deref() {
-        None | Some("*") | Some("") => (true, 0),
-        Some(s) => {
-            let parsed = s.parse().unwrap_or(0);
-            (parsed <= 0, parsed)
-        }
-    };
+    let full_sync = since == 0;
+    let mapped = (req.resource_types == ["mapped_tasks"]).then(|| {
+        temp_map
+            .values()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    });
     let read_state = state.clone();
     let (new_cursor, delta_tasks, deleted_task_uuids) =
-        match crate::blocking::db_value(move || read_delta(&read_state, full_sync, since)).await {
+        match crate::blocking::db_value(move || read_delta(&read_state, full_sync, since, mapped))
+            .await
+        {
             Ok(Ok(v)) => v,
             Ok(Err((stage, e))) => return sync_read_error(stage, e),
             Err(_) => return sync_task_aborted("delta read"),
@@ -452,6 +535,7 @@ async fn sync(
             sync_token: new_cursor.to_string(),
             resources: Resources { tasks: delta_tasks },
             sync_status: status,
+            completion_results,
             temp_id_mapping: temp_map,
             deleted_task_uuids,
         }),
@@ -462,6 +546,23 @@ async fn sync(
 struct EventPayload {
     event_type: String,
     payload: Value,
+}
+
+fn completion_receipt(event_type: &str, next_deadline: Option<&str>) -> Option<DoneOutcome> {
+    match event_type {
+        "task.completed" => Some(DoneOutcome::Completed),
+        "task.recurrence_advanced" => next_deadline.map(|d| DoneOutcome::Advanced {
+            next_deadline: d.into(),
+        }),
+        _ => None,
+    }
+}
+
+fn replay(cmd: &Command, event: &event_log::LoggedEvent) -> CommandOutcome {
+    CommandOutcome::Replayed(
+        replay_temp_mapping(cmd, event),
+        completion_receipt(&event.event_type, event.next_deadline.as_deref()),
+    )
 }
 
 fn replay_temp_mapping(cmd: &Command, event: &event_log::LoggedEvent) -> Option<(String, String)> {
@@ -487,11 +588,8 @@ fn apply_command(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("task_create: args.text required"))?;
-            let source_type = cmd
-                .args
-                .get("source_type")
-                .and_then(Value::as_str)
-                .unwrap_or("sync");
+            let source_type =
+                optional_string(&cmd.args, "task_create", "source_type")?.unwrap_or("sync");
             let (new, ext) = ptask_core::quickadd::parse(text)?.task_parts(source_type);
             let t = tasks::create_with_extensions(&state.db, new, ext, &sync_ctx(actor, cmd))?;
             let payload = serde_json::to_value(&t)?;
@@ -513,8 +611,11 @@ fn apply_command(
                     ));
                 }
             };
-            let note = note_arg(&cmd.args, "task_done")?;
-            let task = tasks::expect_deadline(resolve_task(state, &cmd.args)?, expected)?;
+            let note = optional_string(&cmd.args, "task_done", "note")?;
+            let task = tasks::expect_deadline(
+                resolve_task(state, &cmd.args)?,
+                expected.or(cmd.observed_deadline.as_deref()),
+            )?;
             let outcome = tasks::mark_done_noted(&state.db, &task, note, &sync_ctx(actor, cmd))?;
             let (event_type, mut payload) = match outcome {
                 DoneOutcome::Completed => (
@@ -570,9 +671,12 @@ fn apply_command(
                     ));
                 }
             };
-            tasks::update_deadline(&state.db, &task.id, new_deadline, &sync_ctx(actor, cmd))?;
-            // Echo what was stored (normalised), not the raw input.
-            let stored = tasks::resolve_for_lookup(&state.db, &task.id, true)?.deadline;
+            let stored = tasks::update_deadline_returning(
+                &state.db,
+                &task.id,
+                new_deadline,
+                &sync_ctx(actor, cmd),
+            )?;
             Ok((
                 Some(task.id.clone()),
                 EventPayload {
@@ -594,8 +698,8 @@ fn apply_command(
         }
         "task_retext" => {
             let task = resolve_task(state, &cmd.args)?;
-            let title = cmd.args.get("title").and_then(Value::as_str);
-            let description = cmd.args.get("description").and_then(Value::as_str);
+            let title = optional_string(&cmd.args, "task_retext", "title")?;
+            let description = optional_string(&cmd.args, "task_retext", "description")?;
             if title.is_none() && description.is_none() {
                 return Err(anyhow::anyhow!(
                     "task_retext: at least one of args.title / args.description required"
@@ -619,7 +723,7 @@ fn apply_command(
             ))
         }
         "task_dismiss" => {
-            let note = note_arg(&cmd.args, "task_dismiss")?;
+            let note = optional_string(&cmd.args, "task_dismiss", "note")?;
             let task = resolve_task(state, &cmd.args)?;
             tasks::dismiss_noted(&state.db, &task.id, note, &sync_ctx(actor, cmd))?;
             let mut payload = serde_json::json!({ "task_uuid": task.id, "status": "dismissed" });
@@ -696,11 +800,11 @@ fn apply_command(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ptask_core::Error::Other("task_depend needs args.on".into()))?;
             let on_task = resolve_query(state, on)?;
-            let clear = cmd
-                .args
-                .get("clear")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let clear = match cmd.args.get("clear") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => anyhow::bail!("task_depend: args.clear must be a boolean"),
+            };
             if clear {
                 tasks::remove_dependency(&state.db, &task.id, &on_task.id, &sync_ctx(actor, cmd))?;
             } else {
@@ -740,13 +844,16 @@ fn apply_command(
     }
 }
 
-/// The optional `note` arg of a closing command: absent or null is no note,
-/// a string is the evidence (validated by the core), anything else an error.
-fn note_arg<'a>(args: &'a Value, kind: &str) -> Result<Option<&'a str>, anyhow::Error> {
-    match args.get("note") {
+/// Remote clients omit optional strings or send JSON null when a field is unset.
+fn optional_string<'a>(
+    args: &'a Value,
+    kind: &str,
+    key: &str,
+) -> Result<Option<&'a str>, anyhow::Error> {
+    match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(anyhow::anyhow!("{kind}: args.note must be a string")),
+        Some(_) => Err(anyhow::anyhow!("{kind}: args.{key} must be a string")),
     }
 }
 
@@ -758,45 +865,21 @@ fn resolve_query(state: &AppState, query: &str) -> Result<tasks::Task, anyhow::E
 }
 
 fn resolve_task(state: &AppState, args: &Value) -> Result<tasks::Task, anyhow::Error> {
-    if let Some(s) = args.get("task_uuid").and_then(Value::as_str) {
-        return Ok(task_by_uuid(&state.db, s)?);
+    let uuid = optional_string(args, "task selector", "task_uuid")?;
+    let pt_id = optional_string(args, "task selector", "pt_id")?;
+    if let Some(id) = uuid {
+        let task = task_by_uuid(&state.db, id)?;
+        if let Some(query) = pt_id
+            && tasks::resolve(&state.db, query)?.id != task.id
+        {
+            anyhow::bail!("args.task_uuid and args.pt_id identify different tasks");
+        }
+        return Ok(task);
     }
-    if let Some(s) = args.get("pt_id").and_then(Value::as_str) {
-        let t = tasks::resolve(&state.db, s)?;
-        return Ok(t);
+    if let Some(query) = pt_id {
+        return Ok(tasks::resolve(&state.db, query)?);
     }
     Err(anyhow::anyhow!("expected args.task_uuid or args.pt_id"))
-}
-
-/// Direct fetch by UUID (no PT-N indirection).
-fn task_by_uuid(db: &ptask_core::Db, uuid: &str) -> ptask_core::Result<tasks::Task> {
-    let conn = db.get()?;
-    let row = conn.query_row(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t
-         WHERE t.id = ?1",
-        [uuid],
-        |r| {
-            Ok(tasks::Task {
-                id: r.get(0)?,
-                pt_id: r.get(1)?,
-                title: r.get(2)?,
-                description: r.get(3).unwrap_or_default(),
-                priority: r.get(4)?,
-                status: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-                deadline: r.get(8)?,
-                source_type: r.get(9)?,
-                ai_reasoning: r.get(10).unwrap_or_default(),
-                kind: r.get(11).unwrap_or_else(|_| "ship".to_string()),
-                deliverable: r.get(12).unwrap_or_default(),
-            })
-        },
-    )?;
-    Ok(row)
 }
 
 #[cfg(test)]
@@ -812,6 +895,44 @@ mod tests {
             dir,
             AppState::new(db, Default::default(), Default::default()),
         )
+    }
+
+    #[tokio::test]
+    async fn mapped_readback_returns_only_created_rows_including_on_retry() {
+        let (_dir, state) = test_state();
+        state.db.with_conn(|c| {c.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+            INSERT INTO tasks(id,title,created_at,updated_at)
+            SELECT 'seed-'||n,'existing row',datetime('now'),datetime('now') FROM seq")?; Ok(())}).unwrap();
+        for (scope, count) in [("mapped_tasks", 1), ("tasks", 1001), ("mapped_tasks", 1)] {
+            let response = sync(
+                State(state.clone()),
+                HeaderMap::new(),
+                Json(SyncReq {
+                    sync_token: Some("*".into()),
+                    resource_types: vec![scope.into()],
+                    commands: vec![Command {
+                        kind: "task_create".into(),
+                        uuid: "one-create".into(),
+                        observed_deadline: None,
+                        temp_id: Some("temp".into()),
+                        args: serde_json::json!({"text":"created here"}),
+                    }],
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = body["resources"]["tasks"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            assert!(rows.iter().any(
+                |t| t["id"] == body["temp_id_mapping"]["temp"] && t["title"] == "created here"
+            ));
+            println!("{scope}: {count} rows, {} response body bytes", bytes.len());
+        }
     }
 
     #[tokio::test]
@@ -837,6 +958,7 @@ mod tests {
                     commands: vec![Command {
                         kind: "task_edit".into(),
                         uuid: "invalid-deadline".into(),
+                        observed_deadline: None,
                         temp_id: None,
                         args: serde_json::json!({"task_uuid": task.id, "deadline": value}),
                     }],
@@ -869,6 +991,7 @@ mod tests {
                     "invalid-deadline"
                 }
                 .into(),
+                observed_deadline: None,
                 temp_id: None,
                 args: serde_json::json!({"task_uuid": task.id, "deadline": deadline}),
             };
@@ -884,16 +1007,108 @@ mod tests {
         let cmd = Command {
             kind: "task_edit".into(),
             uuid: "missing-deadline".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({"task_uuid": task.id}),
         };
         assert!(apply_command(&state, &cmd, "test").is_err());
     }
 
+    #[tokio::test]
+    async fn invalid_sync_envelope_refuses_the_batch_before_writing() {
+        let (_dir, state) = test_state();
+        for (cursor, second) in [
+            ("bogus", create_cmd("b", "b", "two")),
+            ("-1", create_cmd("b", "b", "two")),
+            ("*", create_cmd("a", "b", "two")),
+            ("*", create_cmd("b", "a", "two")),
+            ("*", create_cmd(" ", "b", "two")),
+        ] {
+            let req = SyncReq {
+                sync_token: Some(cursor.into()),
+                resource_types: vec![],
+                commands: vec![create_cmd("a", "a", "one"), second],
+            };
+            let resp = sync(State(state.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(task_count(&state), 0);
+        }
+        let cmds = vec![create_cmd("a", "a", "one"), create_cmd("a", "a", "one")];
+        let req = SyncReq {
+            sync_token: None,
+            resource_types: vec![],
+            commands: cmds,
+        };
+        assert_eq!(
+            sync(State(state.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(task_count(&state), 1);
+    }
+
+    #[test]
+    fn mistyped_sync_args_never_partially_edit_or_invert_a_dependency() {
+        let (_dir, state) = test_state();
+        let a = tasks::create(
+            &state.db,
+            tasks::NewTask::minimal("first"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let b = tasks::create(
+            &state.db,
+            tasks::NewTask::minimal("second"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let before = event_log::current_cursor(&state.db).unwrap();
+        for (kind, args) in [
+            (
+                "task_create",
+                serde_json::json!({"text":"bad source","source_type":false}),
+            ),
+            (
+                "task_retext",
+                serde_json::json!({"pt_id":a.pt_id,"title":"partial","description":42}),
+            ),
+            (
+                "task_depend",
+                serde_json::json!({"pt_id":a.pt_id,"on":b.pt_id,"clear":"true"}),
+            ),
+            (
+                "task_priority",
+                serde_json::json!({"pt_id":a.pt_id,"task_uuid":123,"priority":5}),
+            ),
+            (
+                "task_priority",
+                serde_json::json!({"pt_id":a.pt_id,"task_uuid":b.id,"priority":5}),
+            ),
+        ] {
+            let cmd = Command {
+                kind: kind.into(),
+                uuid: "bad".into(),
+                observed_deadline: None,
+                temp_id: None,
+                args,
+            };
+            assert!(matches!(
+                apply_one(&state, &cmd, "test"),
+                CommandOutcome::Failed(_)
+            ));
+            assert_eq!(event_log::current_cursor(&state.db).unwrap(), before);
+        }
+    }
+
     fn create_cmd(uuid: &str, temp_id: &str, text: &str) -> Command {
         Command {
             kind: "task_create".into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: Some(temp_id.into()),
             args: serde_json::json!({ "text": text }),
         }
@@ -901,7 +1116,7 @@ mod tests {
 
     fn outcome_ok(outcome: &CommandOutcome) -> Result<Option<(String, String)>, String> {
         match outcome {
-            CommandOutcome::Applied { temp, .. } | CommandOutcome::Replayed(temp) => {
+            CommandOutcome::Applied { temp, .. } | CommandOutcome::Replayed(temp, _) => {
                 Ok(temp.clone())
             }
             CommandOutcome::Failed(e) | CommandOutcome::LookupFailed(e) => Err(e.clone()),
@@ -932,10 +1147,15 @@ mod tests {
         let done = |uuid: &str| Command {
             kind: "task_done".into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": t.id, "expected_deadline": "2099-01-01" }),
         };
         assert!(outcome_ok(&apply_one(&state, &done("d1"), "hal")).is_ok());
+        let mut stale = done("stale-snapshot");
+        stale.args = serde_json::json!({"task_uuid":t.id});
+        stale.observed_deadline = Some("2099-01-01".into());
+        assert!(outcome_ok(&apply_one(&state, &stale, "hal")).is_err());
         let second = outcome_ok(&apply_one(&state, &done("d2"), "hal"));
         assert!(second.is_err(), "second completion of the same occurrence");
         let after = task_by_uuid(&state.db, &t.id).unwrap();
@@ -945,12 +1165,17 @@ mod tests {
         let plain = Command {
             kind: "task_done".into(),
             uuid: "d3".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": t.id }),
         };
         assert!(outcome_ok(&apply_one(&state, &plain, "hal")).is_ok());
         let after = task_by_uuid(&state.db, &t.id).unwrap();
         assert_eq!(after.deadline.as_deref(), Some("2099-01-03"));
+        tasks::delete_task(&state.db, &t.id, &EventCtx::test()).unwrap();
+        assert!(
+            matches!(apply_one(&state,&done("d1"),"hal"), CommandOutcome::Replayed(_,Some(DoneOutcome::Advanced{next_deadline})) if next_deadline=="2099-01-02")
+        );
     }
 
     #[test]
@@ -963,6 +1188,7 @@ mod tests {
         let on_task = |kind: &str| Command {
             kind: kind.into(),
             uuid: "c-2".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": task_uuid }),
         };
@@ -975,7 +1201,7 @@ mod tests {
         // The same command is still a replay.
         assert!(matches!(
             apply_one(&state, &on_task("task_dismiss"), "hal"),
-            CommandOutcome::Replayed(_)
+            CommandOutcome::Replayed(..)
         ));
 
         // task_create: same uuid, different text or temp_id.
@@ -1028,6 +1254,7 @@ mod tests {
             let cmd = Command {
                 kind: kind.into(),
                 uuid: format!("{kind}-1"),
+                observed_deadline: None,
                 temp_id: None,
                 args,
             };
@@ -1089,6 +1316,7 @@ mod tests {
         let done = Command {
             kind: "task_done".into(),
             uuid: "c-1".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": task_uuid }),
         };
@@ -1180,12 +1408,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let (_, rows, deleted) = read_delta(&state, false, cursor).unwrap();
+        let (_, rows, deleted) = read_delta(&state, false, cursor, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, second.id);
         assert!(deleted.is_empty());
         tasks::delete_task(&state.db, &second.id, &EventCtx::test()).unwrap();
-        let (_, rows, deleted) = read_delta(&state, false, cursor).unwrap();
+        let (_, rows, deleted) = read_delta(&state, false, cursor, None).unwrap();
         assert!(rows.is_empty());
         assert_eq!(deleted, vec![second.id]);
     }
@@ -1254,6 +1482,7 @@ mod tests {
         let cmd = |kind: &str, uuid: &str, args: Value| Command {
             kind: kind.into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: None,
             args,
         };

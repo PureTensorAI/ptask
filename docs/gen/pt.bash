@@ -2296,12 +2296,16 @@ _pt() {
             return 0
             ;;
         pt__subcmd__edit)
-            opts="-h --deadline --clear-deadline --title --desc --label --unlabel --db --json --idempotency-key --color --no-color --help <QUERY>"
+            opts="-h --priority --deadline --clear-deadline --title --desc --label --unlabel --db --json --idempotency-key --color --no-color --help <QUERY>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --priority)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --deadline)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

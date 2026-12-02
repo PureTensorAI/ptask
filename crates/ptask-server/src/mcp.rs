@@ -28,6 +28,17 @@ fn json_ok<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(payload)]))
 }
 
+fn page_ok<T: Serialize>(items: &[T], total: i64) -> Result<CallToolResult, McpError> {
+    let mut result = json_ok(&items)?;
+    let receipt = if total == 0 {
+        "No matches (0 of 0).".into()
+    } else {
+        format!("Showing {} of {total} matches.", items.len())
+    };
+    result.content.push(ContentBlock::text(receipt));
+    Ok(result)
+}
+
 fn domain_err(e: impl std::fmt::Display) -> McpError {
     McpError::invalid_params(format!("{e}"), None)
 }
@@ -84,6 +95,7 @@ fn with_claim(mut v: serde_json::Value, claim: &ptask_core::claims::Claim) -> se
 // ------------------------------------------------------------------ args
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DoneArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -111,6 +123,7 @@ pub struct DoneArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DismissArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -120,6 +133,7 @@ pub struct DismissArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NoteArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring
     /// (a done or dismissed task by PT-N or uuid).
@@ -129,12 +143,14 @@ pub struct NoteArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IdArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -146,6 +162,7 @@ pub struct ClaimArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HeartbeatArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -159,6 +176,7 @@ pub struct HeartbeatArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -172,6 +190,7 @@ pub struct ReleaseArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DependArg {
     /// The dependent task (PT-N, number, uuid, or title substring).
     pub task: String,
@@ -183,6 +202,7 @@ pub struct DependArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NextArg {
     /// Max tasks to return (default 10).
     #[serde(default)]
@@ -190,6 +210,7 @@ pub struct NextArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListArg {
     /// Filter DSL, e.g. "(today | overdue) & p4" or "#infra & @ops". Omit for all pending.
     #[serde(default)]
@@ -200,6 +221,7 @@ pub struct ListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddArg {
     /// Task text. Quick-add tokens parse inline: p1-p5, @label, #project,
     /// ~30m, due:YYYY-MM-DD, deadline phrases ("by friday").
@@ -234,6 +256,7 @@ pub struct AddArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CriteriaArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -252,6 +275,7 @@ pub struct CriteriaArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MergeArg {
     /// The duplicate (open): PT-N, bare number, task uuid, or title substring.
     pub duplicate: String,
@@ -263,6 +287,7 @@ pub struct MergeArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EditArg {
     /// Task handle: PT-N, uuid, or title substring.
     pub id: String,
@@ -285,6 +310,7 @@ pub struct EditArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureArg {
     /// Raw commitment/idea/incident text for the distillation inbox.
     pub text: String,
@@ -300,6 +326,7 @@ pub struct CaptureArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArg {
     /// Free text over titles + descriptions: every word must match;
     /// punctuation and AND/OR/NOT are plain text; a trailing * matches a prefix.
@@ -309,6 +336,7 @@ pub struct SearchArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FluxArg {
     /// Window in minutes (default 1440 = 24h; max 129600 = 90d).
     #[serde(default)]
@@ -316,6 +344,7 @@ pub struct FluxArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DigestArg {
     /// Lookback window in days (default 7).
     #[serde(default)]
@@ -351,6 +380,7 @@ pub struct ApprovalRequestArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalListArg {
     /// pending (default) | approved | rejected | withdrawn | expired | revoked | all
     #[serde(default)]
@@ -358,12 +388,14 @@ pub struct ApprovalListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalIdArg {
     /// AP-n or the row uuid.
     pub id: String,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalListArg {
     /// Include achieved and abandoned goals (default: active only).
     #[serde(default)]
@@ -371,12 +403,14 @@ pub struct GoalListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalIdArg {
     /// G-n or the row uuid.
     pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalLinkArg {
     /// Task handle: PT-N, uuid, or title substring.
     pub task: String,
@@ -437,13 +471,13 @@ impl PtaskMcp {
     ) -> Result<CallToolResult, McpError> {
         let db = self.db.clone();
         on_blocking(move || {
-            let tasks = ptask_core::dag::next_ready(&db, limit.unwrap_or(10).clamp(1, 100))
+            let (tasks, total) = ptask_core::dag::next_page(&db, limit.unwrap_or(10).clamp(1, 100))
                 .map_err(domain_err)?;
             let mut out = Vec::with_capacity(tasks.len());
             for t in &tasks {
                 out.push(with_goals(&db, t, task_json(t))?);
             }
-            json_ok(&out)
+            page_ok(&out, total)
         })
         .await
     }
@@ -461,15 +495,14 @@ impl PtaskMcp {
                 Some(f) => Some(ptask_core::filter::parse(f).map_err(domain_err)?),
                 None => None,
             };
-            let tasks = ptask_core::tasks::list_with_filter(
+            let (tasks, total) = ptask_core::tasks::list_page(
                 &db,
                 expr.as_ref(),
                 Some("pending"),
-                None,
                 limit.unwrap_or(50).clamp(1, 500),
             )
             .map_err(domain_err)?;
-            json_ok(&tasks.iter().map(task_json).collect::<Vec<_>>())
+            page_ok(&tasks.iter().map(task_json).collect::<Vec<_>>(), total)
         })
         .await
     }
@@ -590,8 +623,10 @@ impl PtaskMcp {
         let db = self.db.clone();
         let ctx = self.ctx();
         on_blocking(move || {
-            if claim_next
-                && let Some(m) = lease_minutes
+            if !claim_next && lease_minutes.is_some() {
+                return Err(domain_err("lease_minutes requires claim_next=true"));
+            }
+            if let Some(m) = lease_minutes
                 && !(1..=ptask_core::claims::MAX_LEASE_MINUTES).contains(&m)
             {
                 return Err(domain_err(format!(
@@ -1051,19 +1086,21 @@ impl PtaskMcp {
                 return Err(McpError::invalid_params("query must be non-empty", None));
             }
             let Some(q) = ptask_core::tasks::fts_match_query(&query) else {
-                return json_ok(&Vec::<serde_json::Value>::new());
+                return page_ok(&Vec::<serde_json::Value>::new(), 0);
             };
             let limit = limit.unwrap_or(20).clamp(1, 100) as i64;
-            let rows: Vec<serde_json::Value> = db
+            let (rows, total) = db
                 .with_conn(|c| {
+                    let mut total = 0;
                     let mut stmt = c.prepare(
-                        "SELECT t.id, t.pt_id, t.title, t.status_v2, t.priority
+                        "SELECT t.id, t.pt_id, t.title, t.status_v2, t.priority, COUNT(*) OVER ()
                          FROM tasks_fts f JOIN tasks t ON t.rowid = f.rowid
                          WHERE tasks_fts MATCH ?1
                          ORDER BY rank LIMIT ?2",
                     )?;
                     let rows = stmt
                         .query_map((&q, limit), |r| {
+                            total = r.get(5)?;
                             Ok(serde_json::json!({
                                 "id": r.get::<_, String>(0)?,
                                 "pt_id": r.get::<_, Option<String>>(1)?,
@@ -1073,10 +1110,10 @@ impl PtaskMcp {
                             }))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok(rows)
+                    Ok((rows, total))
                 })
                 .map_err(domain_err)?;
-            json_ok(&rows)
+            page_ok(&rows, total)
         })
         .await
     }
@@ -1151,7 +1188,10 @@ impl PtaskMcp {
         let db = self.db.clone();
         on_blocking(move || {
             let items = ptask_core::approvals::list(&db, status.as_deref()).map_err(domain_err)?;
-            json_ok(&items.iter().map(|a| a.to_json(None)).collect::<Vec<_>>())
+            page_ok(
+                &items.iter().map(|a| a.to_json(None)).collect::<Vec<_>>(),
+                items.len() as i64,
+            )
         })
         .await
     }
@@ -1194,11 +1234,12 @@ impl PtaskMcp {
         let db = self.db.clone();
         on_blocking(move || {
             let items = ptask_core::goals::list(&db, all).map_err(domain_err)?;
-            json_ok(
+            page_ok(
                 &items
                     .iter()
                     .map(ptask_core::goals::GoalListItem::to_json)
                     .collect::<Vec<_>>(),
+                items.len() as i64,
             )
         })
         .await
@@ -1392,6 +1433,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ptask_core::event_log::current_cursor(&db).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_receipts_distinguish_truncation_and_empty_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("pages.db")).unwrap();
+        for title in ["warehouse one", "warehouse two", "warehouse three"] {
+            ptask_core::tasks::create(&db, ptask_core::NewTask::minimal(title), &EventCtx::test())
+                .unwrap();
+        }
+        let mcp = PtaskMcp::new(db, "reader".into());
+        for result in [
+            mcp.task_next(Parameters(NextArg { limit: Some(1) })).await,
+            mcp.task_list(Parameters(ListArg {
+                filter: None,
+                limit: Some(1),
+            }))
+            .await,
+            mcp.task_search(Parameters(SearchArg {
+                query: "warehouse".into(),
+                limit: Some(1),
+            }))
+            .await,
+        ] {
+            let value = serde_json::to_value(result.unwrap()).unwrap();
+            assert_eq!(value["content"][1]["text"], "Showing 1 of 3 matches.");
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rows.len(), 1);
+        }
+        let empty = mcp
+            .task_search(Parameters(SearchArg {
+                query: "absent".into(),
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["content"][1]["text"],
+            "No matches (0 of 0)."
+        );
     }
 
     #[tokio::test]
@@ -2088,6 +2170,40 @@ mod tests {
         // A plain unrelated add has no possible_duplicates key.
         let other = text(add("Renew the office lease", false).await.unwrap());
         assert!(other.get("possible_duplicates").is_none());
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_unknown_fields_and_orphan_lease() {
+        assert!(
+            serde_json::from_value::<DoneArg>(serde_json::json!({
+                "id": "PT-1", "expected_deadine": ""
+            }))
+            .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("mcp.db")).unwrap();
+        let task = ptask_core::tasks::create(
+            &db,
+            ptask_core::NewTask::minimal("stay open"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let cursor = ptask_core::event_log::current_cursor(&db).unwrap();
+        let args =
+            serde_json::from_value(serde_json::json!({"id":task.id, "lease_minutes":2})).unwrap();
+        assert!(
+            PtaskMcp::new(db.clone(), "tester".into())
+                .task_done(Parameters(args))
+                .await
+                .is_err()
+        );
+        assert_eq!(ptask_core::event_log::current_cursor(&db).unwrap(), cursor);
+        assert_eq!(
+            ptask_core::tasks::resolve_for_lookup(&db, &task.id, false)
+                .unwrap()
+                .status,
+            "todo"
+        );
     }
 
     #[tokio::test]

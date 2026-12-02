@@ -3,18 +3,9 @@
 use crate::telegram::{Bot, ChatId, Message};
 use anyhow::Result;
 use ptask_core::Db;
+use ptask_core::event_log::{self, CommandFingerprint, EventCtx, ReplayCheck};
 use ptask_core::tasks::DoneOutcome;
 use tracing::info;
-
-/// Attribution for Telegram-bot-initiated mutations.
-fn bot_ctx() -> ptask_core::event_log::EventCtx {
-    ptask_core::event_log::EventCtx {
-        actor: "telegram".into(),
-        source: "bot".into(),
-        event_uuid: None,
-        command: None,
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtCommand {
@@ -82,9 +73,23 @@ pub async fn dispatch(bot: Bot, msg: Message, cmd: PtCommand, db: Db) -> Result<
     );
     match cmd {
         PtCommand::Help => send(&bot, chat_id, help_text()).await?,
-        PtCommand::Add(text) => handle_add(&bot, chat_id, &db, &text).await?,
+        PtCommand::Add(text) => {
+            send(
+                &bot,
+                chat_id,
+                mutation_reply(&db, chat_id, msg.message_id, "add", &text),
+            )
+            .await?
+        }
         PtCommand::List(filter) => handle_list(&bot, chat_id, &db, &filter).await?,
-        PtCommand::Done(query) => handle_done(&bot, chat_id, &db, &query).await?,
+        PtCommand::Done(query) => {
+            send(
+                &bot,
+                chat_id,
+                mutation_reply(&db, chat_id, msg.message_id, "done", &query),
+            )
+            .await?
+        }
         PtCommand::Next(rest) => handle_next(&bot, chat_id, &db, &rest).await?,
     }
     Ok(())
@@ -109,37 +114,73 @@ fn help_text() -> String {
     )
 }
 
-async fn handle_add(bot: &Bot, chat_id: ChatId, db: &Db, text: &str) -> Result<()> {
+/// Telegram can redeliver a message until the next poll acknowledges it.
+fn mutation_reply(db: &Db, chat: ChatId, message_id: i64, verb: &str, text: &str) -> String {
+    let key = format!("tg-msg:{}:{message_id}", chat.0);
+    let ctx = EventCtx {
+        actor: "telegram".into(),
+        source: "bot".into(),
+        event_uuid: Some(key.clone()),
+        command: Some(CommandFingerprint::new(verb, text)),
+    };
+    let check = ReplayCheck {
+        actor: &ctx.actor,
+        task_uuid: None,
+        command: ctx.command.as_ref(),
+        event_types: if verb == "add" {
+            &["task.created"]
+        } else {
+            &["task.completed", "task.recurrence_advanced"]
+        },
+    };
+    let replay = || -> Result<Option<String>> {
+        Ok(event_log::check_replay(db, &key, &check)?.map(|e| {
+            format!(
+                "✓ already applied: /{verb} (task {})",
+                e.task_uuid.as_deref().unwrap_or("?")
+            )
+        }))
+    };
+    match replay() {
+        Ok(Some(reply)) => return reply,
+        Err(e) => return format!("{verb} failed: {e}"),
+        Ok(None) => {}
+    }
+    let result = if verb == "add" {
+        add_reply(db, text, &ctx)
+    } else {
+        done_reply(db, text, &ctx)
+    };
+    match result {
+        Ok(reply) => reply,
+        // Another poller may have won after the initial journal read.
+        Err(e) => match replay() {
+            Ok(Some(reply)) => reply,
+            _ => format!("{verb} failed: {e}"),
+        },
+    }
+}
+
+fn add_reply(db: &Db, text: &str, ctx: &EventCtx) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        send(bot, chat_id, "usage: /add <quick-add text>").await?;
-        return Ok(());
+        return Ok("usage: /add <quick-add text>".into());
     }
     let q = match ptask_core::quickadd::parse(trimmed) {
         Ok(q) => q,
-        Err(e) => {
-            send(bot, chat_id, format!("parse failed: {}", e)).await?;
-            return Ok(());
-        }
+        Err(e) => return Ok(format!("parse failed: {e}")),
     };
     let (new, ext) = q.task_parts("telegram");
-    match ptask_core::tasks::create_with_extensions(db, new, ext, &bot_ctx()) {
-        Ok(t) => {
-            let pt = t.pt_id.as_deref().unwrap_or("?");
-            let mut msg = format!("✓ {} {}", pt, t.title);
-            if let Some(d) = &t.deadline {
-                msg.push_str(&format!("\n  due: {}", d));
-            }
-            if let Some(rec) = &q.recurrence {
-                msg.push_str(&format!("\n  recurring: {}", rec.original_input));
-            }
-            send(bot, chat_id, msg).await?;
-        }
-        Err(e) => {
-            send(bot, chat_id, format!("create failed: {}", e)).await?;
-        }
+    let t = ptask_core::tasks::create_with_extensions(db, new, ext, ctx)?;
+    let pt = t.pt_id.as_deref().unwrap_or("?");
+    let mut msg = format!("✓ {} {}", pt, t.title);
+    if let Some(d) = &t.deadline {
+        msg.push_str(&format!("\n  due: {}", d));
     }
-    Ok(())
+    if let Some(rec) = &q.recurrence {
+        msg.push_str(&format!("\n  recurring: {}", rec.original_input));
+    }
+    Ok(msg)
 }
 
 async fn handle_list(bot: &Bot, chat_id: ChatId, db: &Db, filter: &str) -> Result<()> {
@@ -178,45 +219,50 @@ fn list_reply(db: &Db, filter: &str) -> String {
     out
 }
 
-async fn handle_done(bot: &Bot, chat_id: ChatId, db: &Db, query: &str) -> Result<()> {
+fn done_reply(db: &Db, query: &str, ctx: &EventCtx) -> Result<String> {
     let q = query.trim();
     if q.is_empty() {
-        send(bot, chat_id, "usage: /done <PT-N | substring>").await?;
-        return Ok(());
+        return Ok("usage: /done <PT-N | substring>".into());
     }
-    let task = match ptask_core::tasks::resolve(db, q) {
-        Ok(t) => t,
-        Err(e) => {
-            send(bot, chat_id, format!("{}", e)).await?;
-            return Ok(());
-        }
-    };
+    let task = ptask_core::tasks::resolve(db, q)?;
     let pt = task.pt_id.as_deref().unwrap_or("?");
-    match ptask_core::tasks::mark_done(db, &task, &bot_ctx()) {
-        Ok(DoneOutcome::Completed) => {
-            send(bot, chat_id, format!("✓ done: {} {}", pt, task.title)).await?;
-        }
-        Ok(DoneOutcome::Advanced { next_deadline }) => {
-            send(
-                bot,
-                chat_id,
-                format!(
-                    "↻ advanced: {} {}\n  next: {}",
-                    pt, task.title, next_deadline
-                ),
-            )
-            .await?;
-        }
-        Err(e) => {
-            send(bot, chat_id, format!("done failed: {}", e)).await?;
-        }
+    Ok(match ptask_core::tasks::mark_done(db, &task, ctx)? {
+        DoneOutcome::Completed => format!("✓ done: {} {}", pt, task.title),
+        DoneOutcome::Advanced { next_deadline } => format!(
+            "↻ advanced: {} {}\n  next: {}",
+            pt, task.title, next_deadline
+        ),
+    })
+}
+
+fn next_limit(rest: &str) -> Option<usize> {
+    match rest.trim() {
+        "" => Some(10),
+        arg => arg
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(50)),
     }
-    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn next_limit_distinguishes_missing_from_invalid() {
+    assert_eq!(next_limit(""), Some(10));
+    assert_eq!(next_limit(" 3 "), Some(3));
+    assert_eq!(next_limit("100"), Some(50));
+    for arg in ["0", "two", "-1", "2 3"] {
+        assert_eq!(next_limit(arg), None);
+    }
 }
 
 async fn handle_next(bot: &Bot, chat_id: ChatId, db: &Db, rest: &str) -> Result<()> {
-    let limit: usize = rest.trim().parse().unwrap_or(10).min(50);
-    let rows = match ptask_core::dag::next_ready(db, limit) {
+    let Some(limit) = next_limit(rest) else {
+        send(bot, chat_id, "usage: /next [positive task count]").await?;
+        return Ok(());
+    };
+    let (rows, total) = match ptask_core::dag::next_page(db, limit) {
         Ok(r) => r,
         Err(e) => {
             send(bot, chat_id, format!("next failed: {}", e)).await?;
@@ -233,7 +279,7 @@ async fn handle_next(bot: &Bot, chat_id: ChatId, db: &Db, rest: &str) -> Result<
         let label = ptask_core::priority::label(t.priority);
         out.push_str(&format!("{} [{}] {}\n", pt, label, t.title));
     }
-    out.push_str(&format!("\n{} ready", rows.len()));
+    out.push_str(&format!("\n{} of {total} ready", rows.len()));
     send(bot, chat_id, out).await?;
     Ok(())
 }
@@ -285,6 +331,26 @@ mod tests {
     fn ignores_non_commands_and_unknown_commands() {
         assert_eq!(PtCommand::parse_message("add Buy bread"), None);
         assert_eq!(PtCommand::parse_message("/unknown"), None);
+    }
+
+    #[test]
+    fn redelivered_messages_do_not_duplicate_tasks_or_advance_the_next_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ptask_core::Db::open(dir.path().join("bot.db")).unwrap();
+        let send =
+            |chat, id, verb, text| super::mutation_reply(&db, super::ChatId(chat), id, verb, text);
+        let text = "Review backups every day";
+        assert!(send(1, 7, "add", text).contains("PT-1"));
+        assert!(send(1, 7, "add", text).contains("already applied"));
+        assert!(send(2, 7, "add", text).contains("PT-2"));
+        assert!(send(1, 7, "add", "different").contains("failed"));
+        assert_eq!(ptask_core::tasks::list_all(&db).unwrap().len(), 2);
+        let first = send(1, 8, "done", "PT-1");
+        assert!(first.contains("advanced"), "{first}");
+        let task = || ptask_core::tasks::resolve(&db, "PT-1").unwrap();
+        let deadline = task().deadline;
+        assert!(send(1, 8, "done", "PT-1").contains("already applied"));
+        assert_eq!(task().deadline, deadline);
     }
 
     #[test]

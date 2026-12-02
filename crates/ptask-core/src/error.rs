@@ -19,6 +19,9 @@ pub enum Error {
     #[error("invalid db path: {0}")]
     InvalidDbPath(String),
 
+    #[error("unknown status {0:?}")]
+    InvalidStatus(String),
+
     #[error("pt_id not found: {0}")]
     PtIdNotFound(String),
 

@@ -347,6 +347,15 @@ fn dash_allowed_hosts(list: Option<&str>, url: Option<&str>) -> Vec<String> {
 /// `$PTASK_DASH_DOMAINS` as the sidecar's `parse_domains` reads it. Malformed
 /// entries are logged and skipped: `from_env` cannot fail, so the sidecar's
 /// refuse-to-start is not mirrored here.
+pub fn valid_domain_key(key: &str) -> bool {
+    key != "all"
+        && key.len() <= 24
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 fn parse_dash_domains(raw: Option<&str>) -> Vec<DashDomain> {
     let mut domains: Vec<DashDomain> = Vec::new();
     for entry in raw
@@ -357,15 +366,10 @@ fn parse_dash_domains(raw: Option<&str>) -> Vec<DashDomain> {
     {
         let fields: Vec<&str> = entry.split(':').map(str::trim).collect();
         let key = fields[0];
-        let key_ok = key.len() <= 24
-            && key.starts_with(|c: char| c.is_ascii_lowercase())
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+
         let abbr = fields.get(2).copied().filter(|a| !a.is_empty());
         if fields.len() > 3
-            || !key_ok
-            || key == "all"
+            || !valid_domain_key(key)
             || domains.iter().any(|d| d.key == key)
             || abbr.is_some_and(|a| a.len() > 5)
         {

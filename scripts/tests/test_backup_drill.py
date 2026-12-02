@@ -188,6 +188,44 @@ class BackupLegsTests(unittest.TestCase):
         self.assertEqual(len(list(self.near.glob("ptask-tasks-*.db"))), 1)
         self.assertIn("FAILED leg(s): off-site", r.stderr)
 
+    def test_invalid_retention_preserves_existing_backups(self):
+        for target in (self.near, self.dr):
+            old = target / "ptask-tasks-2020-01-01.db"
+            old.write_bytes(b"existing backup")
+            backdate(old, days=60)
+        for retain in ("0", "-2", "1+1", "typo"):
+            with self.subTest(retain=retain):
+                r = self.sb.run("ptask-backup.sh", PTASK_BACKUP_RETAIN=retain, **self.env)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("PTASK_BACKUP_RETAIN", r.stderr)
+                self.assertEqual(self.sb.calls(), [])
+                for target in (self.near, self.dr):
+                    self.assertEqual((target / "ptask-tasks-2020-01-01.db").read_bytes(),
+                                     b"existing backup")
+
+    def test_retained_count_failure_fails_that_leg(self):
+        find = self.sb.bin / "find"
+        find.write_text(
+            "#!/bin/sh\n"
+            'case "$* " in *" -delete "*) ;; *"/near "*) exit 1 ;; esac\n'
+            f'exec "{shutil.which("find")}" "$@"\n'
+        )
+        find.chmod(0o700)
+        r = self.sb.run("ptask-backup.sh", **self.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAILED leg(s): nearby", r.stderr)
+        self.assertIn("offsite ok", r.stdout)
+
+    def test_retention_in_days_uses_decimal_and_keeps_the_boundary(self):
+        for name, days in (("keep", 7), ("prune", 8)):
+            path = self.near / f"ptask-tasks-{name}.db"
+            path.touch()
+            backdate(path, days=days, hours=1)
+        r = self.sb.run("ptask-backup.sh", PTASK_BACKUP_RETAIN="08", **self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.near / "ptask-tasks-keep.db").exists())
+        self.assertFalse((self.near / "ptask-tasks-prune.db").exists())
+
     def test_both_legs_ok(self):
         r = self.sb.run("ptask-backup.sh", **self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -296,6 +334,14 @@ class RestoreDrillTests(unittest.TestCase):
         )
 
     # -- passes -------------------------------------------------------------
+    def test_replica_verifies_live_filename_with_uri_delimiters(self):
+        self.healthy_backups()
+        path = self.sb.live.with_name("tasks #1?%.db")
+        self.sb.live.rename(path)
+        result = self.drill("--replica-only", PTASK_DB=str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.drill("--replica-only", "--unknown").returncode, 64)
+
     def test_healthy_backups_pass(self):
         self.healthy_backups()
         r = self.drill()
@@ -323,6 +369,21 @@ class RestoreDrillTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("replication stalled", r.stderr)
         self.assertIn("1 check(s) failed: litestream", r.stderr)
+
+    def test_newer_matching_write_cannot_hide_an_older_stale_task(self):
+        execute(self.sb.live, "update tasks set updated_at=? where id=2", ago(hours=1))
+        self.healthy_backups()
+        execute(self.sb.live, "update tasks set status='done', updated_at=? where id=1", ago(hours=2))
+        r = self.drill("--replica-only")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("replication stalled", r.stderr)
+
+    def test_small_count_difference_cannot_hide_a_missing_settled_task(self):
+        self.healthy_backups()
+        execute(self.replica, "delete from tasks where id=1")
+        r = self.drill("--replica-only")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("replication stalled", r.stderr)
 
     def test_replica_missing_rows_fails(self):
         self.healthy_backups()

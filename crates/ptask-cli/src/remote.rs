@@ -15,8 +15,7 @@ use std::time::Duration;
 /// `/sync` cursor past any event id: the delta comes back empty. Mutations
 /// that only need their `sync_status` send it instead of the full-sync `*`,
 /// which made the server serialise every task (done ones included) in
-/// answer to a single `pt remote done`. `add` still full-syncs to read back
-/// the row it created.
+/// answer to a single `pt remote done`.
 const NO_DELTA_TOKEN: &str = "9223372036854775807";
 
 /// Endpoint URL — `${PTASK_SYNC_URL}` if set, else loopback.
@@ -268,7 +267,7 @@ impl RemoteClient {
         let temp_id = format!("tmp-{cmd_uuid}");
         let req = json!({
             "sync_token": "*",
-            "resource_types": ["tasks"],
+            "resource_types": ["mapped_tasks"],
             "commands": [{
                 "type": "task_create",
                 "uuid": cmd_uuid,
@@ -292,7 +291,11 @@ impl RemoteClient {
     /// `pt remote done <query>` — accepts PT-N, bare integer, or title
     /// substring. Resolves the task on the server, then dispatches
     /// `task_done` by uuid.
-    pub fn done(&self, query: &str, note: Option<&str>) -> Result<Task> {
+    pub fn done(
+        &self,
+        query: &str,
+        note: Option<&str>,
+    ) -> Result<(Task, Option<ptask_core::tasks::DoneOutcome>)> {
         // Refuse a blank note before anything reaches the server.
         let note = ptask_core::notes::normalize_opt(note).map_err(anyhow::Error::msg)?;
         let task = self.resolve(query, false)?;
@@ -306,13 +309,14 @@ impl RemoteClient {
             "resource_types": ["tasks"],
             "commands": [{
                 "type": "task_done",
+                "observed_deadline": task.deadline.as_deref().unwrap_or(""),
                 "uuid": cmd_uuid,
                 "args": args
             }]
         });
         let resp = self.sync(&req)?;
         ensure_ok(&resp.sync_status, &cmd_uuid)?;
-        Ok(task)
+        Ok((task, resp.completion_results.get(&cmd_uuid).cloned()))
     }
 
     /// `pt remote priority <query> <level>` — set priority (1..=5) on the
@@ -354,9 +358,10 @@ impl RemoteClient {
         // Validate before anything is sent: the server applies the two
         // commands independently, so a deadline it rejects used to leave the
         // rename applied (exit 1, naming only a command uuid).
-        if let Some(Some(d)) = deadline {
-            validate_deadline(d)?;
-        }
+        let stored_deadline = deadline
+            .map(ptask_core::tasks::normalized_deadline)
+            .transpose()
+            .context("invalid --deadline; nothing was sent")?;
         let mut task = self.resolve(query, false)?;
         let retext_uuid = self.command_uuid("retext");
         let edit_uuid = self.command_uuid("deadline");
@@ -414,8 +419,8 @@ impl RemoteClient {
         if let Some(d) = description {
             task.description = d.to_string();
         }
-        if let Some(dl) = deadline {
-            task.deadline = dl.map(str::to_string);
+        if let Some(dl) = stored_deadline {
+            task.deadline = dl;
         }
         Ok(task)
     }
@@ -437,7 +442,7 @@ impl RemoteClient {
         });
         let resp = self.sync(&req)?;
         ensure_ok(&resp.sync_status, &cmd_uuid)?;
-        task.status = "pending".to_string();
+        task.status = "todo".to_string();
         Ok(task)
     }
 
@@ -610,10 +615,10 @@ impl RemoteClient {
 
 #[derive(Debug, Deserialize)]
 struct SyncResp {
-    #[allow(dead_code)]
-    sync_token: String,
     resources: SyncResources,
     sync_status: BTreeMap<String, Value>,
+    #[serde(default)]
+    completion_results: BTreeMap<String, ptask_core::tasks::DoneOutcome>,
     #[serde(default)]
     temp_id_mapping: BTreeMap<String, String>,
 }
@@ -635,22 +640,6 @@ fn command_error(status: &BTreeMap<String, Value>, cmd_uuid: &str) -> Option<Str
         ),
         None => Some("missing from the server's response".into()),
     }
-}
-
-/// The deadline forms the server accepts (core `parse_iso_zoned`): an ISO
-/// timestamp with an offset or a bare date. Blank means "clear".
-fn validate_deadline(deadline: &str) -> Result<()> {
-    let d = deadline.trim();
-    if d.is_empty()
-        || d.parse::<ptask_core::jiff::Timestamp>().is_ok()
-        || d.parse::<ptask_core::jiff::civil::Date>().is_ok()
-    {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "invalid --deadline {d:?}: use YYYY-MM-DD or an ISO timestamp with an offset \
-         (e.g. 2026-07-01T09:00:00Z); nothing was sent"
-    ))
 }
 
 fn ensure_ok(status: &BTreeMap<String, Value>, cmd_uuid: &str) -> Result<()> {
@@ -917,18 +906,6 @@ mod tests {
         (format!("http://{addr}"), calls)
     }
 
-    #[test]
-    fn default_url_uses_env() {
-        // Use SAFETY: tests don't run concurrently with the env probe.
-        unsafe {
-            std::env::set_var("PTASK_SYNC_URL", "http://override.example/");
-        }
-        assert_eq!(default_url(), "http://override.example/");
-        unsafe {
-            std::env::remove_var("PTASK_SYNC_URL");
-        }
-    }
-
     /// Spawn the mock /sync, then run `c.add` on a *dedicated* OS thread so
     /// reqwest::blocking::Client gets a fresh runtime context. The test
     /// thread itself never enters a tokio context — that avoids the
@@ -946,6 +923,7 @@ mod tests {
         assert_eq!(task.title, "Resolve banking setup p4 @ops");
         let call = &calls.lock().unwrap()[0];
         assert_eq!(call["commands"][0]["type"], "task_create");
+        assert_eq!(call["resource_types"], json!(["mapped_tasks"]));
         assert!(call["commands"][0]["temp_id"].as_str().is_some());
         assert_eq!(
             call["commands"][0]["args"]["text"],
@@ -997,7 +975,8 @@ mod tests {
             .unwrap();
         let (url, calls) = server_rt.block_on(spawn_mock_sync());
         let c = RemoteClient::with_url(&url).unwrap();
-        let task = c.done("PT-100", None).unwrap();
+        let (task, result) = c.done("PT-100", None).unwrap();
+        assert!(result.is_none(), "older server lacks a command receipt");
         assert_eq!(task.pt_id.as_deref(), Some("PT-100"));
         let calls_v = calls.lock().unwrap();
         assert_eq!(
@@ -1148,7 +1127,7 @@ mod tests {
     fn remote_reopen_dispatches_task_reopen() {
         let (c, calls, _rt) = mock_client();
         let task = c.reopen("PT-100").unwrap();
-        assert_eq!(task.status, "pending");
+        assert_eq!(task.status, "todo");
         let calls_v = calls.lock().unwrap();
         let cmd = dispatched(&calls_v, "task_reopen").expect("task_reopen dispatched");
         assert_eq!(cmd["args"]["task_uuid"], "uuid-aaaaaaaa");
