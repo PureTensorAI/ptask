@@ -353,9 +353,10 @@ impl RemoteClient {
         // Validate before anything is sent: the server applies the two
         // commands independently, so a deadline it rejects used to leave the
         // rename applied (exit 1, naming only a command uuid).
-        if let Some(Some(d)) = deadline {
-            validate_deadline(d)?;
-        }
+        let stored_deadline = deadline
+            .map(ptask_core::tasks::normalized_deadline)
+            .transpose()
+            .context("invalid --deadline; nothing was sent")?;
         let mut task = self.resolve(query, false)?;
         let retext_uuid = self.command_uuid("retext");
         let edit_uuid = self.command_uuid("deadline");
@@ -413,8 +414,8 @@ impl RemoteClient {
         if let Some(d) = description {
             task.description = d.to_string();
         }
-        if let Some(dl) = deadline {
-            task.deadline = dl.map(str::to_string);
+        if let Some(dl) = stored_deadline {
+            task.deadline = dl;
         }
         Ok(task)
     }
@@ -436,7 +437,7 @@ impl RemoteClient {
         });
         let resp = self.sync(&req)?;
         ensure_ok(&resp.sync_status, &cmd_uuid)?;
-        task.status = "pending".to_string();
+        task.status = "todo".to_string();
         Ok(task)
     }
 
@@ -632,22 +633,6 @@ fn command_error(status: &BTreeMap<String, Value>, cmd_uuid: &str) -> Option<Str
         ),
         None => Some("missing from the server's response".into()),
     }
-}
-
-/// The deadline forms the server accepts (core `parse_iso_zoned`): an ISO
-/// timestamp with an offset or a bare date. Blank means "clear".
-fn validate_deadline(deadline: &str) -> Result<()> {
-    let d = deadline.trim();
-    if d.is_empty()
-        || d.parse::<ptask_core::jiff::Timestamp>().is_ok()
-        || d.parse::<ptask_core::jiff::civil::Date>().is_ok()
-    {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "invalid --deadline {d:?}: use YYYY-MM-DD or an ISO timestamp with an offset \
-         (e.g. 2026-07-01T09:00:00Z); nothing was sent"
-    ))
 }
 
 fn ensure_ok(status: &BTreeMap<String, Value>, cmd_uuid: &str) -> Result<()> {
@@ -1146,7 +1131,7 @@ mod tests {
     fn remote_reopen_dispatches_task_reopen() {
         let (c, calls, _rt) = mock_client();
         let task = c.reopen("PT-100").unwrap();
-        assert_eq!(task.status, "pending");
+        assert_eq!(task.status, "todo");
         let calls_v = calls.lock().unwrap();
         let cmd = dispatched(&calls_v, "task_reopen").expect("task_reopen dispatched");
         assert_eq!(cmd["args"]["task_uuid"], "uuid-aaaaaaaa");

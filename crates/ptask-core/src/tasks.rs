@@ -1249,6 +1249,16 @@ pub fn update_deadline(
     deadline: Option<&str>,
     ctx: &EventCtx,
 ) -> Result<()> {
+    update_deadline_returning(db, task_uuid, deadline, ctx).map(|_| ())
+}
+
+/// Update a deadline and return the exact value committed by this writer.
+pub fn update_deadline_returning(
+    db: &Db,
+    task_uuid: &str,
+    deadline: Option<&str>,
+    ctx: &EventCtx,
+) -> Result<Option<String>> {
     // An empty or whitespace-only string means "clear", the same as `None`:
     // surfaces spell a clear differently (CLI `--deadline ''`, a JSON `""`
     // over /sync or MCP, a blanked dashboard field) and every one of them
@@ -1256,24 +1266,17 @@ pub fn update_deadline(
     // Normalising here keeps the recurring-task guard below correct for all
     // of them. Surrounding whitespace is trimmed off a real date too, and a
     // real date is stored in the canonical form (see normalize_when).
-    let deadline = deadline
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(normalize_when)
-        .transpose()?;
-    let deadline = deadline.as_deref();
+    let stored = normalized_deadline(deadline)?;
+    let deadline = stored.as_deref();
     let now = iso_now();
     let mut conn = db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-    let has_recurrence_table = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pt_recurrence'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0;
+    let has_recurrence_table = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pt_recurrence'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
     let has_recurrence = if has_recurrence_table {
         tx.query_row(
             "SELECT COUNT(*) FROM pt_recurrence WHERE task_uuid=?1",
@@ -1322,7 +1325,16 @@ pub fn update_deadline(
         &serde_json::json!({ "task_uuid": task_uuid, "deadline": deadline }),
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(stored)
+}
+
+/// The stored deadline for a supplied string. Blank and absent both mean clear.
+pub fn normalized_deadline(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(normalize_when)
+        .transpose()
 }
 
 /// Delete a task (and any side-table rows via ON DELETE CASCADE). The row

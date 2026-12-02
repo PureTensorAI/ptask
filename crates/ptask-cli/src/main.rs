@@ -4912,7 +4912,7 @@ fn cmd_remote(c: RemoteCommand) -> Result<()> {
             let out = remote_outcome(
                 &task,
                 "reopen",
-                serde_json::json!({ "status": task.status }),
+                serde_json::json!({ "status": "pending", "status_v2": task.status }),
             );
             emit(&out, || {
                 println!(

@@ -632,9 +632,12 @@ fn apply_command(
                     ));
                 }
             };
-            tasks::update_deadline(&state.db, &task.id, new_deadline, &sync_ctx(actor, cmd))?;
-            // Echo what was stored (normalised), not the raw input.
-            let stored = tasks::resolve_for_lookup(&state.db, &task.id, true)?.deadline;
+            let stored = tasks::update_deadline_returning(
+                &state.db,
+                &task.id,
+                new_deadline,
+                &sync_ctx(actor, cmd),
+            )?;
             Ok((
                 Some(task.id.clone()),
                 EventPayload {

@@ -282,6 +282,23 @@ fn json_flag_is_honoured_by_remote_verbs() {
     assert_eq!(remote(&["priority", "PT-2", "critical"])["priority"], 5);
     let edited = remote(&["edit", "PT-2", "--deadline", "2031-01-01"]);
     assert_eq!(edited["deadline"], "2031-01-01", "{edited:#}");
+    for input in [" 2031-01-01T11:10:09 ", "2031-01-01T11:10:09+08:00", "  "] {
+        let change = remote(&["edit", "PT-2", "--deadline", input]);
+        assert_eq!(change["deadline"], remote(&["show", "PT-2"])["deadline"]);
+    }
+    let bad = pt.run(&[
+        "remote",
+        "edit",
+        "PT-2",
+        "--title",
+        "unexpected",
+        "--deadline",
+        "0000-01-01",
+        "--url",
+        url,
+    ]);
+    assert!(!bad.status.success());
+    assert_eq!(remote(&["show", "PT-2"])["title"], added["title"]);
     assert_eq!(remote(&["start", "PT-2"])["pt_id"], "PT-2");
     assert_eq!(remote(&["depend", "PT-2", "--on", "PT-1"])["on"], "PT-1");
     assert_eq!(
@@ -290,7 +307,9 @@ fn json_flag_is_honoured_by_remote_verbs() {
     );
     assert_eq!(remote(&["next"]).as_array().unwrap().len(), 2);
     assert_eq!(remote(&["done", "PT-2"])["pt_id"], "PT-2");
-    assert_eq!(remote(&["reopen", "PT-2"])["pt_id"], "PT-2");
+    let reopened = remote(&["reopen", "PT-2"]);
+    assert_eq!(reopened["status"], "pending");
+    assert_eq!(reopened["status_v2"], remote(&["show", "PT-2"])["status"]);
     assert_eq!(remote(&["snooze", "PT-2", "2031-02-01"])["pt_id"], "PT-2");
     assert_eq!(remote(&["dismiss", "PT-2"])["status"], "dismissed");
     assert_eq!(remote(&["rm", "PT-2", "--yes"])["deleted"], true);
