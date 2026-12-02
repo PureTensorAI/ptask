@@ -34,6 +34,9 @@ async fn dashboard_aggregates_cover_all_pending_tasks() {
             .unwrap()
         }
     };
+    let page = get("/api/tasks?status=pending&limit=2").await;
+    assert_eq!(page["total"], 5001);
+    assert_eq!(page["tasks"].as_array().unwrap().len(), 2);
     let timeline = get("/api/timeline").await;
     assert_eq!(timeline["items"].as_array().unwrap().len(), 1);
     assert_eq!(timeline["items"][0]["id"], "row-5001");

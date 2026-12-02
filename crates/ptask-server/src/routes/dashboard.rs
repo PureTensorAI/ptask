@@ -451,7 +451,7 @@ fn q_tasks(
     status: &str,
     limit: i64,
     order_sql: &str,
-) -> ptask_core::Result<Vec<serde_json::Value>> {
+) -> ptask_core::Result<(Vec<serde_json::Value>, i64)> {
     let cols = TASK_COLS
         .iter()
         .map(|c| format!("t.{}", c))
@@ -469,8 +469,9 @@ fn q_tasks(
             "WHERE t.status = ?2"
         },
     );
-    let conn = state.db.get()?;
-    let mut stmt = conn.prepare(&base)?;
+    let mut conn = state.db.get()?;
+    let tx = conn.transaction()?;
+    let mut stmt = tx.prepare(&base)?;
     let rows: Vec<serde_json::Value> = if status == "all" {
         stmt.query_map(rusqlite::params![limit], row_to_task)?
             .collect::<std::result::Result<_, _>>()?
@@ -478,7 +479,20 @@ fn q_tasks(
         stmt.query_map(rusqlite::params![limit, status], row_to_task)?
             .collect::<std::result::Result<_, _>>()?
     };
-    Ok(rows.into_iter().map(finish_task).collect())
+    drop(stmt);
+    let total = if rows.len() as i64 != limit {
+        rows.len() as i64
+    } else if status == "all" {
+        tx.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?
+    } else {
+        tx.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status=?1",
+            [status],
+            |r| r.get(0),
+        )?
+    };
+    tx.commit()?;
+    Ok((rows.into_iter().map(finish_task).collect(), total))
 }
 
 fn q_closed(state: &AppState, limit: i64) -> ptask_core::Result<Vec<serde_json::Value>> {
@@ -572,7 +586,9 @@ fn api_tasks_blocking(state: AppState, headers: HeaderMap, q: TasksQ) -> Respons
         );
     };
     match q_tasks(&state, &status, limit, order_sql) {
-        Ok(tasks) => Json(serde_json::json!({"tasks": tasks})).into_response(),
+        Ok((tasks, total)) => {
+            Json(serde_json::json!({"tasks": tasks,"total":total})).into_response()
+        }
         Err(e) => jerr(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -591,7 +607,9 @@ fn api_critical_blocking(state: AppState, headers: HeaderMap, q: TasksQ) -> Resp
     }
     let limit = q.limit.unwrap_or(12).clamp(1, 100);
     match q_tasks(&state, "pending", limit, TASK_ORDERS[DEFAULT_ORDER].1) {
-        Ok(tasks) => Json(serde_json::json!({"tasks": tasks})).into_response(),
+        Ok((tasks, total)) => {
+            Json(serde_json::json!({"tasks": tasks,"total":total})).into_response()
+        }
         Err(e) => jerr(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }

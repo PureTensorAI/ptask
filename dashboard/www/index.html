@@ -198,6 +198,7 @@ section{margin-top:22px}
 .sec-h h2{font-family:var(--font-head);font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.14em;color:var(--muted)}
 .sec-h .ln{flex:1;height:1px;background:var(--border)}
 .sec-h .ct{font-size:12px;color:var(--dim)}
+#board-scope{margin:12px 0;color:var(--text);font-size:14px}
 
 /* critical strip */
 .crit-strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:var(--gap)}
@@ -1017,6 +1018,7 @@ button,[role="button"]{touch-action:manipulation}
 <main class="wrap" id="main">
   <!-- a <div>, deliberately: body.phone main>section{display:none} hides every
        pane but the active one, and the capture result must survive that -->
+  <p id="board-scope" role="status" hidden></p>
   <div class="capres" id="capres" role="status" aria-live="polite" hidden></div>
 
   <section id="approvals">
@@ -2064,7 +2066,9 @@ $('#cap-btn').onclick=()=>{
 /* flux is windowed (30m/1h/6h/24h/7d); the backend returns every window so
    switching range is a local re-render off the last stats payload. */
 const FLUX_NAMES={'30m':'30 minutes','1h':'1 hour','6h':'6 hours','24h':'24 hours','7d':'7 days'};
-let _lastStats=null;
+let _lastStats=null, _pendingTotal=null;
+function partialBoard(){return _pendingTotal==null?_pendingAll.length>=5000:_pendingTotal>_pendingAll.length;}
+function loadedScope(){return partialBoard()?' among loaded tasks':'';}
 let _fluxWin=localStorage.getItem('ptask-flux-win')||'24h';
 function fluxData(s){
   const f=s&&s.flux&&s.flux.by_window; if(!f) return null;
@@ -2081,7 +2085,7 @@ function renderChips(s){
     if(t.priority===5)c5++; else if(t.priority===4)c4++;
     if(t.days_until!=null){ if(t.days_until<0) over++; else if(t.days_until<=7) due7++; }
   });
-  const openN=_tasks.length;
+  const openN=_tasks.length, openLabel=partialBoard()?'shown':'open';
   const fd=fluxData(s), win=_fluxWin;
   const flux=!fd?'':
     `<button class="chip flux" data-act="flux" aria-haspopup="menu" title="last ${FLUX_NAMES[win]||win}, all domains: ${fd.added} added (${fd.added_human} operator · ${fd.added_robot} auto) · ${fd.done} completed — click to change range">`+
@@ -2091,13 +2095,13 @@ function renderChips(s){
     <span class="chip urg"><b>${c4}</b> urgent</span>
     <span class="chip over"><b>${over}</b> overdue</span>
     <span class="chip"><b>${due7}</b> due ≤7d</span>
-    <span class="chip"><b>${openN}</b> open</span>${flux}`;
+    <span class="chip"><b>${openN}</b> ${openLabel}</span>${flux}`;
   /* phone: one compact line instead of five wrapping chips (saved ~2 header
      rows). Only one of #chips / #chips-c is display:'d, so no double SR read. */
   $('#chips-c').innerHTML=
     `<b class="c5">${c5}</b> crit · <b class="c4">${c4}</b> urg`+
     (over>0?` · <b class="cov">${over}</b> over`:'')+
-    `<span class="cc-open"> · <b>${openN}</b> open</span>`+
+    `<span class="cc-open"> · <b>${openN}</b> ${openLabel}</span>`+
     (!fd?'':` · <span data-act="flux" role="button" tabindex="0">+${fd.added}/−${fd.done} ${win}▾</span>`);
   $('#ver').textContent='pt · v'+s.version;
   const bd=$('#tab-crit-bd'); if(bd) bd.textContent=c5>0?String(c5):'';
@@ -2108,10 +2112,11 @@ function renderDomainCounts(){
   _pendingAll.forEach(t=>{const d=domainOf(t);if(d in counts)counts[d]++;});
   const set=(d,n,abbr,label)=>{
     const b=$(`#domains [data-d="${d}"]`); if(!b) return;
-    b.innerHTML=`${esc(abbr)} <span class="dn">${n}</span>`;
-    b.setAttribute('aria-label',`${label} — ${n} pending task${n===1?'':'s'}`);
+    const partial=partialBoard()&&(d!=='all'||_pendingTotal==null);
+    b.innerHTML=`${esc(abbr)} <span class="dn">${n}${partial?'+':''}</span>`;
+    b.setAttribute('aria-label',`${label} — ${n} pending task${n===1?'':'s'}${partial?' among loaded tasks':''}`);
   };
-  set('all',_pendingAll.length,'ALL','All domains');
+  set('all',_pendingTotal??_pendingAll.length,'ALL','All domains');
   _domains.forEach(d=>set(d.key,counts[d.key],d.abbr,d.label));
 }
 /* Severity is the primary key everywhere the board lists tasks in order; the
@@ -2126,7 +2131,7 @@ function bySeverity(a,b){
 function renderCritical(tasks){
   $('#crit-ct').textContent=tasks.length+' by severity, then score'+(_domain==='all'?'':' · '+DNAME[_domain].toLowerCase());
   if(!tasks.length){
-    $('#crit').innerHTML='<div class="ph">nothing critical'+inDom()+' — the board is clear</div>';
+    $('#crit').innerHTML='<div class="ph">nothing critical'+inDom()+(partialBoard()?loadedScope():' — the board is clear')+'</div>';
     seenCrit=new Set(); return;
   }
   $('#crit').innerHTML=tasks.map(t=>{
@@ -2251,8 +2256,8 @@ function wireLaneBody(b){
   b.onscroll=refresh;
 }
 function renderTimeline(items){
-  $('#tl-ct').textContent=items.length+' dated tasks'+(_domain==='all'?'':' · '+DNAME[_domain].toLowerCase());
-  if(!items.length){$('#tltrack').innerHTML='<div class="tl-lab" style="left:50%;top:-8px">no dated tasks'+inDom()+'</div>';return;}
+  $('#tl-ct').textContent=items.length+' dated tasks'+loadedScope()+(_domain==='all'?'':' · '+DNAME[_domain].toLowerCase());
+  if(!items.length){$('#tltrack').innerHTML='<div class="tl-lab" style="left:50%;top:-8px">no dated tasks'+inDom()+loadedScope()+'</div>';return;}
   const days=items.map(i=>i.days_until);
   let lo=Math.min(...days,0), hi=Math.max(...days,1); if(hi-lo<1)hi=lo+1;
   const pad=(hi-lo)*0.06; lo-=pad; hi+=pad;
@@ -2296,7 +2301,7 @@ function heatColor(v,max){
 }
 function renderHeat(h){
   _lastHeat=h;
-  if(!h.rows.length){$('#heat').innerHTML='<div class="ph">no pending tasks'+inDom()+'</div>';return;}
+  if(!h.rows.length){$('#heat').innerHTML='<div class="ph">no pending tasks'+inDom()+loadedScope()+'</div>';return;}
   let max=0; h.rows.forEach(r=>Object.values(r.cells).forEach(v=>{if(v>max)max=v;}));
   let html='<table><tr><th></th>'+h.buckets.map(b=>`<th>${b}</th>`).join('')+'</tr>';
   h.rows.forEach(r=>{
@@ -2570,7 +2575,7 @@ function renderReview(){
     ?'REVIEW — '+stale.length+' stalest, oldest first'
     :'REVIEW MODE — '+stale.length+' stalest · j/k move · x done · d dismiss · s snooze · e edit · r exit';
   $('#rv-ct').textContent=stale.length+' tasks, oldest first';
-  if(!stale.length){$('#review-list').innerHTML='<div class="ph">nothing pending to review'+inDom()+'</div>';return;}
+  if(!stale.length){$('#review-list').innerHTML='<div class="ph">nothing pending to review'+inDom()+loadedScope()+'</div>';return;}
   $('#review-list').innerHTML=stale.map(t=>`<div class="tcard" data-id="${t.pt_id||t.id}" data-uuid="${t.id}" style="margin-bottom:10px">
     <div class="tt" style="cursor:pointer" role="button" tabindex="0" data-act="drawer">${esc(t.title)}</div>
     <div class="tm"><span class="tmm">${ptrigger(t)}${originTag(t)}${domainTag(t)}<span class="age">${Math.round(t.age_days)}d old</span>${dueChip(t)}
@@ -2782,7 +2787,7 @@ function filterDomain(list){
 function statusLine(){
   if(!_lastGood||$('#sbar').classList.contains('err')) return;
   $('#status').textContent='updated '+_lastGood+' · '+_tasks.length+' pending'
-    +(_domain==='all'?'':' · '+DNAME[_domain].toLowerCase());
+    +loadedScope()+(_domain==='all'?'':' · '+DNAME[_domain].toLowerCase());
 }
 /* one render pass over the cached payloads — called on load AND on every
    domain switch (the switch is a pure local re-render, like the flux picker) */
@@ -2791,6 +2796,8 @@ function renderAll(){
   const keepId=selId();
   const pending=filterDomain(_pendingAll);
   _tasks=pending;
+  const scope=$('#board-scope'); scope.hidden=!partialBoard();
+  if(!scope.hidden) scope.textContent='Showing the first '+_pendingAll.length.toLocaleString()+(_pendingTotal==null?' pending tasks (total unavailable)':' of '+_pendingTotal.toLocaleString()+' pending tasks')+'. Domain counts, task panels and charts cover these rows.';
   renderChips(_lastStats);
   renderDomainCounts();
   renderCritical(pending.slice().sort(bySeverity).slice(0,12));
@@ -2812,6 +2819,7 @@ async function load(force){
       api('/api/tasks?status=pending&limit=5000'),
       api('/api/tasks?status=all&order=created&limit=20'),
       api('/api/closed?limit=100')]);
+    _pendingTotal=Number.isSafeInteger(all.total)?all.total:null;
     _lastStats=stats; _pendingAll=all.tasks; _addedAll=rec.tasks; _closedAll=closed.tasks;
     _recentAll=[..._closedAll,..._addedAll];
     _lastGood=new Date().toLocaleTimeString();

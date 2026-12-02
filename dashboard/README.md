@@ -141,8 +141,8 @@ transaction.
 | GET | `/healthz` | systemd/tunnel probe |
 | GET | `/api/config` | public dashboard title, domains, default domain, and version |
 | GET | `/api/stats` | counts, throughput, overdue, due≤7d; `flux.by_window.<w>.by_actor` (v0.24) |
-| GET | `/api/tasks?status=&limit=` | tasks + scoring fields + `project` + `labels` (v0.12) |
-| GET | `/api/critical?limit=` | top pending by `priority_score` |
+| GET | `/api/tasks?status=&limit=` | up to 5,000 matching tasks with scoring fields, `project` and `labels`. `total` counts all matches in the same snapshot. |
+| GET | `/api/critical?limit=` | top pending tasks by severity, then score |
 | GET | `/api/timeline` | pending tasks with a deadline |
 | GET | `/api/heatmap` | priority × age-bucket matrix |
 | POST | `/api/tasks/<id>/done` | shells `pt done [--note=…] <id>`; optional `{"note"}` is the closure evidence (v0.23) |
@@ -151,8 +151,8 @@ transaction.
 | POST | `/api/tasks/<id>/dismiss` | shells `pt dismiss [--note=…] <id>` (v0.12; optional `{"note"}` reason, v0.23) |
 | POST | `/api/tasks/<id>/reopen` | shells `pt reopen <id>` (v0.12) |
 | POST | `/api/tasks/<id>/delete` | superadmin: shells `pt rm --yes -- PT-N` for a task in any status (`<id>` is the PT-N or uuid; the sidecar looks up the PT-N for the confirmation and receipt). Permanent, tombstoned for delta sync. Needs `X-PTask-Decide-Token` = `PTASK_DASH_DECIDE_TOKEN` (403 `decide_token_required` / `decide_disabled` otherwise); unknown task 404 (v0.26) |
-| POST | `/api/tasks/<id>/edit` `{title?, description?, priority?, deadline?, labels_add?, labels_remove?}` | shells `pt edit` (+ `pt priority` for level); null deadline clears (v0.12) |
-| POST | `/api/tasks` `{title, description?, priority?, deadline?}` | shells `pt add [--priority=] [--description=] [--deadline=] -- "<title>"` |
+| POST | `/api/tasks/<id>/edit` `{title?, description?, priority?, deadline?, labels_add?, labels_remove?}` | applies supplied changes atomically. A null deadline clears it. |
+| POST | `/api/tasks` `{title, description?, priority?, deadline?, domain?}` | shells `pt add [--priority=] [--description=] [--deadline=] -- "<title>"` |
 | POST | `/api/voice` (raw audio body) | Whisper STT → Bedrock Claude draft → `{transcript, fields:{title,description,priority,deadline,labels,domain,reason}}` to pre-fill the composer |
 | POST | `/api/voice/task` (raw audio body) | The same pipeline, then `pt add` — the header capture bar's one-press path. Returns `{ok, pt_id, id, transcript, fields, stt, llm}`. Rejects silence and Whisper artefacts with `ok:false` and creates nothing |
 | GET | `/api/approvals?status=` | `pt --json approval ls --status <s>` (whitelisted statuses; default pending) |

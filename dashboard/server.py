@@ -464,9 +464,14 @@ def _row_to_task(r: sqlite3.Row) -> dict:
 
 # ----------------------------------------------------------------------- query
 def q_tasks(status="pending", limit=500, order=None):
+    return q_task_page(status, limit, order)["tasks"]
+
+
+def q_task_page(status="pending", limit=500, order=None):
     order = order or TASK_ORDERS[DEFAULT_TASK_ORDER]
     con = connect()
     try:
+        con.execute("BEGIN")
         # pt_id (PT-N) lives in pt_extensions; it is the handle `pt done` accepts
         # and the dashboard displays. LEFT JOIN so a missing
         # extension row still returns the task.
@@ -482,7 +487,11 @@ def q_tasks(status="pending", limit=500, order=None):
         else:
             sql = base + f"WHERE t.status=? ORDER BY {order_q} LIMIT ?"
             rows = con.execute(sql, (status, limit)).fetchall()
-        return [_row_to_task(r) for r in rows]
+        total = len(rows)
+        if total == limit:
+            total = (con.execute("SELECT count(*) FROM tasks") if status == "all" else
+                     con.execute("SELECT count(*) FROM tasks WHERE status=?", (status,))).fetchone()[0]
+        return {"tasks": [_row_to_task(r) for r in rows], "total": total}
     finally:
         con.close()
 
@@ -1597,14 +1606,13 @@ class Handler(BaseHTTPRequestHandler):
                 order_key = (qs.get("order", [DEFAULT_TASK_ORDER])[0])
                 if order_key not in TASK_ORDERS:
                     raise ValueError("order must be one of: " + ", ".join(sorted(TASK_ORDERS)))
-                return self._json({"tasks": q_tasks(status=status, limit=limit,
-                                                    order=TASK_ORDERS[order_key])})
+                return self._json(q_task_page(status=status, limit=limit, order=TASK_ORDERS[order_key]))
             if path == "/api/closed":
                 limit = parse_limit(qs.get("limit", ["100"])[0], 100, 500)
                 return self._json({"tasks": q_closed(limit=limit)})
             if path == "/api/critical":
                 limit = parse_limit(qs.get("limit", ["12"])[0], 12, 100)
-                return self._json({"tasks": q_tasks(status="pending", limit=limit)})
+                return self._json(q_task_page(status="pending", limit=limit))
             if path == "/api/timeline":
                 return self._json({"items": q_timeline()})
             if path == "/api/heatmap":

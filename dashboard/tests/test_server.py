@@ -951,6 +951,9 @@ class TaskOrderTests(unittest.TestCase):
             try:
                 got = server.q_tasks(status="all", limit=10,
                                      order=server.TASK_ORDERS["created"])
+                page = server.q_task_page(status="pending", limit=1)
+                self.assertEqual(page["total"], 2)
+                self.assertEqual(len(page["tasks"]), 1)
             finally:
                 server.DB_PATH = old_db
         self.assertEqual([t["id"] for t in got], ["c", "b", "a"])
