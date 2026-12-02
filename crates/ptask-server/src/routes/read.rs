@@ -89,8 +89,11 @@ async fn list(
         } else {
             Some(params.status.as_str())
         };
-        match ptask_core::tasks::list_with_filter(&state.db, expr.as_ref(), status, None, limit) {
-            Ok(tasks) => Json(serde_json::json!({ "tasks": tasks })).into_response(),
+        match ptask_core::tasks::list_page(&state.db, expr.as_ref(), status, limit) {
+            Ok((tasks, total)) => {
+                Json(serde_json::json!({ "count": tasks.len(), "total": total, "tasks": tasks }))
+                    .into_response()
+            }
             Err(e) => (
                 if matches!(e, ptask_core::Error::InvalidStatus(_)) {
                     StatusCode::BAD_REQUEST
@@ -117,8 +120,11 @@ async fn next(
             return resp;
         }
         let limit = params.limit.clamp(1, MAX_NEXT_LIMIT);
-        match ptask_core::dag::next_ready(&state.db, limit) {
-            Ok(tasks) => Json(serde_json::json!({ "tasks": tasks })).into_response(),
+        match ptask_core::dag::next_page(&state.db, limit) {
+            Ok((tasks, total)) => {
+                Json(serde_json::json!({ "count": tasks.len(), "total": total, "tasks": tasks }))
+                    .into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("{e}") })),

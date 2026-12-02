@@ -9,21 +9,21 @@ use crate::error::Result;
 use crate::storage::Db;
 use crate::tasks::Task;
 
-/// `scope` is a static predicate chosen by the caller. Readiness and ordering
-/// are shared by the queue, the unblocked list and the atomic claim.
+const READY_FROM: &str = "FROM tasks t WHERE t.status_v2 IN ('triage','backlog','todo','in_progress')
+    AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks d ON d.id=l.to_uuid
+        WHERE l.from_uuid=t.id AND l.kind='depends_on' AND d.status_v2 NOT IN ('done','dismissed'))";
+
+/// Scope is a static predicate selected by the queue, unblocked list or claim.
 fn ready_sql(scope: &str) -> String {
     format!(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2,
-                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                    t.kind, t.deliverable
-             FROM tasks t WHERE t.status_v2 IN ('triage','backlog','todo','in_progress')
-               AND {scope}
-               AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks d ON d.id=l.to_uuid
-                   WHERE l.from_uuid=t.id AND l.kind='depends_on'
-                     AND d.status_v2 NOT IN ('done','dismissed'))
-             ORDER BY {} LIMIT ?1",
+        "SELECT {} {READY_FROM} AND {scope} ORDER BY {} LIMIT ?1",
+        crate::tasks::TASK_COLUMNS,
         crate::ordering::SortKey::default().sql()
     )
+}
+
+pub fn next_page(db: &Db, limit: usize) -> Result<(Vec<Task>, i64)> {
+    crate::tasks::counted_task_rows(db, READY_FROM, &[], limit)
 }
 
 pub fn next_ready(db: &Db, limit: usize) -> Result<Vec<Task>> {

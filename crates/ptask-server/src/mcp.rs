@@ -28,6 +28,17 @@ fn json_ok<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(payload)]))
 }
 
+fn page_ok<T: Serialize>(items: &[T], total: i64) -> Result<CallToolResult, McpError> {
+    let mut result = json_ok(&items)?;
+    let receipt = if total == 0 {
+        "No matches (0 of 0).".into()
+    } else {
+        format!("Showing {} of {total} matches.", items.len())
+    };
+    result.content.push(ContentBlock::text(receipt));
+    Ok(result)
+}
+
 fn domain_err(e: impl std::fmt::Display) -> McpError {
     McpError::invalid_params(format!("{e}"), None)
 }
@@ -460,13 +471,13 @@ impl PtaskMcp {
     ) -> Result<CallToolResult, McpError> {
         let db = self.db.clone();
         on_blocking(move || {
-            let tasks = ptask_core::dag::next_ready(&db, limit.unwrap_or(10).clamp(1, 100))
+            let (tasks, total) = ptask_core::dag::next_page(&db, limit.unwrap_or(10).clamp(1, 100))
                 .map_err(domain_err)?;
             let mut out = Vec::with_capacity(tasks.len());
             for t in &tasks {
                 out.push(with_goals(&db, t, task_json(t))?);
             }
-            json_ok(&out)
+            page_ok(&out, total)
         })
         .await
     }
@@ -484,15 +495,14 @@ impl PtaskMcp {
                 Some(f) => Some(ptask_core::filter::parse(f).map_err(domain_err)?),
                 None => None,
             };
-            let tasks = ptask_core::tasks::list_with_filter(
+            let (tasks, total) = ptask_core::tasks::list_page(
                 &db,
                 expr.as_ref(),
                 Some("pending"),
-                None,
                 limit.unwrap_or(50).clamp(1, 500),
             )
             .map_err(domain_err)?;
-            json_ok(&tasks.iter().map(task_json).collect::<Vec<_>>())
+            page_ok(&tasks.iter().map(task_json).collect::<Vec<_>>(), total)
         })
         .await
     }
@@ -1076,19 +1086,21 @@ impl PtaskMcp {
                 return Err(McpError::invalid_params("query must be non-empty", None));
             }
             let Some(q) = ptask_core::tasks::fts_match_query(&query) else {
-                return json_ok(&Vec::<serde_json::Value>::new());
+                return page_ok(&Vec::<serde_json::Value>::new(), 0);
             };
             let limit = limit.unwrap_or(20).clamp(1, 100) as i64;
-            let rows: Vec<serde_json::Value> = db
+            let (rows, total) = db
                 .with_conn(|c| {
+                    let mut total = 0;
                     let mut stmt = c.prepare(
-                        "SELECT t.id, t.pt_id, t.title, t.status_v2, t.priority
+                        "SELECT t.id, t.pt_id, t.title, t.status_v2, t.priority, COUNT(*) OVER ()
                          FROM tasks_fts f JOIN tasks t ON t.rowid = f.rowid
                          WHERE tasks_fts MATCH ?1
                          ORDER BY rank LIMIT ?2",
                     )?;
                     let rows = stmt
                         .query_map((&q, limit), |r| {
+                            total = r.get(5)?;
                             Ok(serde_json::json!({
                                 "id": r.get::<_, String>(0)?,
                                 "pt_id": r.get::<_, Option<String>>(1)?,
@@ -1098,10 +1110,10 @@ impl PtaskMcp {
                             }))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok(rows)
+                    Ok((rows, total))
                 })
                 .map_err(domain_err)?;
-            json_ok(&rows)
+            page_ok(&rows, total)
         })
         .await
     }
@@ -1176,7 +1188,10 @@ impl PtaskMcp {
         let db = self.db.clone();
         on_blocking(move || {
             let items = ptask_core::approvals::list(&db, status.as_deref()).map_err(domain_err)?;
-            json_ok(&items.iter().map(|a| a.to_json(None)).collect::<Vec<_>>())
+            page_ok(
+                &items.iter().map(|a| a.to_json(None)).collect::<Vec<_>>(),
+                items.len() as i64,
+            )
         })
         .await
     }
@@ -1219,11 +1234,12 @@ impl PtaskMcp {
         let db = self.db.clone();
         on_blocking(move || {
             let items = ptask_core::goals::list(&db, all).map_err(domain_err)?;
-            json_ok(
+            page_ok(
                 &items
                     .iter()
                     .map(ptask_core::goals::GoalListItem::to_json)
                     .collect::<Vec<_>>(),
+                items.len() as i64,
             )
         })
         .await
@@ -1417,6 +1433,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ptask_core::event_log::current_cursor(&db).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_receipts_distinguish_truncation_and_empty_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("pages.db")).unwrap();
+        for title in ["warehouse one", "warehouse two", "warehouse three"] {
+            ptask_core::tasks::create(&db, ptask_core::NewTask::minimal(title), &EventCtx::test())
+                .unwrap();
+        }
+        let mcp = PtaskMcp::new(db, "reader".into());
+        for result in [
+            mcp.task_next(Parameters(NextArg { limit: Some(1) })).await,
+            mcp.task_list(Parameters(ListArg {
+                filter: None,
+                limit: Some(1),
+            }))
+            .await,
+            mcp.task_search(Parameters(SearchArg {
+                query: "warehouse".into(),
+                limit: Some(1),
+            }))
+            .await,
+        ] {
+            let value = serde_json::to_value(result.unwrap()).unwrap();
+            assert_eq!(value["content"][1]["text"], "Showing 1 of 3 matches.");
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rows.len(), 1);
+        }
+        let empty = mcp
+            .task_search(Parameters(SearchArg {
+                query: "absent".into(),
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["content"][1]["text"],
+            "No matches (0 of 0)."
+        );
     }
 
     #[tokio::test]

@@ -262,7 +262,7 @@ async fn handle_next(bot: &Bot, chat_id: ChatId, db: &Db, rest: &str) -> Result<
         send(bot, chat_id, "usage: /next [positive task count]").await?;
         return Ok(());
     };
-    let rows = match ptask_core::dag::next_ready(db, limit) {
+    let (rows, total) = match ptask_core::dag::next_page(db, limit) {
         Ok(r) => r,
         Err(e) => {
             send(bot, chat_id, format!("next failed: {}", e)).await?;
@@ -279,7 +279,7 @@ async fn handle_next(bot: &Bot, chat_id: ChatId, db: &Db, rest: &str) -> Result<
         let label = ptask_core::priority::label(t.priority);
         out.push_str(&format!("{} [{}] {}\n", pt, label, t.title));
     }
-    out.push_str(&format!("\n{} ready", rows.len()));
+    out.push_str(&format!("\n{} of {total} ready", rows.len()));
     send(bot, chat_id, out).await?;
     Ok(())
 }

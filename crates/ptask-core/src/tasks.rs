@@ -333,18 +333,32 @@ pub fn list_with_filter_sorted(
     limit: usize,
     sort: SortKey,
 ) -> Result<Vec<Task>> {
+    let (from, bound) = filtered_from(filter_expr, status, priority_filter)?;
     let conn = db.get()?;
-    let mut sql = String::from(
-        // The filter DSL compiles `@label` / `#project` atoms to `x.labels` /
-        // `x.project` (see filter::to_sql), so the base query must join the
-        // pt_extensions compat view under alias `x`. LEFT JOIN keeps tasks with
-        // no extension row (e.g. pre-backfill legacy rows) visible for
-        // non-label/project filters.
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t LEFT JOIN pt_extensions x ON x.task_uuid = t.id",
-    );
+    read_task_rows(&conn, &from, &bound, sort, limit)
+}
+
+/// A page and the number of matches in the same SQLite snapshot.
+pub fn list_page(
+    db: &Db,
+    filter: Option<&crate::filter::Expr>,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<Task>, i64)> {
+    let (from, bound) = filtered_from(filter, status, None)?;
+    counted_task_rows(db, &from, &bound, limit)
+}
+
+fn filtered_from(
+    filter_expr: Option<&crate::filter::Expr>,
+    status: Option<&str>,
+    priority_filter: Option<i64>,
+) -> Result<(String, Vec<rusqlite::types::Value>)> {
+    let mut sql = String::from("FROM tasks t");
+    if filter_expr.is_some() {
+        // The DSL compiles label and project atoms against the extension view.
+        sql.push_str(" LEFT JOIN pt_extensions x ON x.task_uuid = t.id");
+    }
     let mut conds: Vec<String> = Vec::new();
     let mut bound: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -378,20 +392,49 @@ pub fn list_with_filter_sorted(
         sql.push_str(" WHERE ");
         sql.push_str(&conds.join(" AND "));
     }
-    sql.push_str(&format!(" ORDER BY {} LIMIT ?", sort.sql()));
-    bound.push(rusqlite::types::Value::Integer(
-        i64::try_from(limit).unwrap_or(i64::MAX),
-    ));
-    // Final placeholder index for LIMIT.
-    let limit_idx = bound.len();
-    sql = sql.replacen("LIMIT ?", &format!("LIMIT ?{}", limit_idx), 1);
+    Ok((sql, bound))
+}
 
-    let mut stmt = conn.prepare(&sql)?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        bound.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-    let rows = stmt.query_map(params_refs.as_slice(), row_to_task)?;
-    let out: Vec<Task> = rows.collect::<std::result::Result<_, _>>()?;
-    Ok(out)
+pub(crate) const TASK_COLUMNS: &str = "t.id,t.pt_id,t.title,t.description,t.priority,t.status_v2,
+    t.created_at,t.updated_at,t.deadline,t.source_type,t.ai_reasoning,t.kind,t.deliverable";
+
+fn read_task_rows(
+    conn: &rusqlite::Connection,
+    from: &str,
+    bound: &[rusqlite::types::Value],
+    sort: SortKey,
+    limit: usize,
+) -> Result<Vec<Task>> {
+    // The limit is a usize, and the order comes from SortKey's static SQL.
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLUMNS} {from} ORDER BY {} LIMIT {limit}",
+        sort.sql()
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bound), row_to_task)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn counted_task_rows(
+    db: &Db,
+    from: &str,
+    bound: &[rusqlite::types::Value],
+    limit: usize,
+) -> Result<(Vec<Task>, i64)> {
+    let mut conn = db.get()?;
+    let tx = conn.transaction()?;
+    let rows = read_task_rows(&tx, from, bound, SortKey::default(), limit)?;
+    let total = if rows.len() < limit {
+        rows.len() as i64
+    } else {
+        tx.query_row(
+            &format!("SELECT COUNT(*) {from}"),
+            rusqlite::params_from_iter(bound),
+            |r| r.get(0),
+        )?
+    };
+    tx.commit()?;
+    Ok((rows, total))
 }
 
 /// List tasks (optionally filtered by status + priority). Mirrors Python `get_tasks`.
@@ -427,23 +470,7 @@ pub fn list(
 
     let mut stmt = conn.prepare(&sql)?;
     let params_refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
-    let rows = stmt.query_map(params_refs.as_slice(), |r| {
-        Ok(Task {
-            id: r.get(0)?,
-            pt_id: r.get(1)?,
-            title: r.get(2)?,
-            description: r.get(3).unwrap_or_default(),
-            priority: r.get(4)?,
-            status: r.get(5)?,
-            created_at: r.get(6)?,
-            updated_at: r.get(7)?,
-            deadline: r.get(8)?,
-            source_type: r.get(9)?,
-            ai_reasoning: r.get(10).unwrap_or_default(),
-            kind: r.get(11).unwrap_or_else(|_| "ship".to_string()),
-            deliverable: r.get(12).unwrap_or_default(),
-        })
-    })?;
+    let rows = stmt.query_map(params_refs.as_slice(), row_to_task)?;
     let out: Vec<Task> = rows.collect::<std::result::Result<_, _>>()?;
     Ok(out)
 }
