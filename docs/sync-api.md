@@ -67,13 +67,13 @@ the environment variable is set on the client node.
   "commands": [
     {
       "type": "task_create",
-      "uuid": "<idempotency-key>",
+      "uuid": "create-bread-1",
       "temp_id": "client-side-temp",
       "args": { "text": "buy bread tomorrow 10am @home p1 ~30m" }
     },
     {
       "type": "task_done",
-      "uuid": "<idempotency-key>",
+      "uuid": "complete-42-1",
       "args": { "pt_id": "PT-42" }
     }
   ]
@@ -83,7 +83,7 @@ the environment variable is set on the client node.
 | Field | Notes |
 |---|---|
 | `sync_token` | `"*"`, `""`, or absent → full sync. Otherwise an opaque integer string from a prior response. |
-| `resource_types` | advisory; `["tasks"]` is the only meaningful value today. |
+| `resource_types` | `["tasks"]` requests the ordinary sync. `["mapped_tasks"]` alone requests only the rows identified by this response’s `temp_id_mapping`, including on a replay. |
 | `commands` | optional; pure read if empty. |
 | `commands[].uuid` | client-generated, idempotency key, scoped to the authenticated client. Replaying the *same* command (same `type`, `args` and `temp_id`) returns `"ok"` (with its `temp_id_mapping`) without re-applying; the same uuid with a different type, args or temp_id is a per-command error and nothing is applied. A uuid starting with `capture` (any case) is reserved for the capture lane and is a per-command error. |
 | `commands[].temp_id` | optional client-side handle; mapped to the real `task_uuid` in the response. |
@@ -111,6 +111,7 @@ A malformed cursor, a blank command UUID, conflicting commands with the same UUI
   `pt delete`) since `sync_token`. Drop them from the local copy. Always
   empty on a full sync, whose task set replaces client state wholesale.
 - `sync_token` is the new monotonic cursor (current `pt_event_log.id`).
+- A mapped readback contains only command results. Keep the regular sync cursor for the next incremental refresh of a local replica.
 
 ### Commands
 
@@ -130,8 +131,7 @@ A malformed cursor, a blank command UUID, conflicting commands with the same UUI
 | `task_delete` (v1.10.0) | `{ task_uuid \| pt_id }` | **hard-deletes** the task row and its side-table rows (labels, links, recurrence, `interactions` history) — not reversible. A `task.deleted` tombstone stays in `pt_event_log` and reaches other clients as `deleted_task_uuids`. Use `task_dismiss` for a reversible close. |
 
 Each command records exactly one event keyed on its `uuid`, so `/sync` replays
-are idempotent. More commands (`task_delete`, `view_save`, …) are backward-
-compatible additions; the wire format is stable.
+are idempotent.
 
 ## `GET /resolve`
 
@@ -147,6 +147,7 @@ GET /resolve?query=archive%20receipt&include_terminal=true
 Semantics:
 
 - `PT-N` or bare integer `N` matches the exact PT id across any status.
+- A task UUID matches the exact task across any status.
 - Other queries perform a case-insensitive title substring search.
 - `include_terminal=false` excludes `done` and `dismissed` title matches.
 - `include_terminal=true` includes all statuses for read/reopen flows.

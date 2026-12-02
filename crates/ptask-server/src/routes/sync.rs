@@ -3,7 +3,7 @@
 //! Request:
 //!   {
 //!     "sync_token": "<opaque integer string>",   // "*" or absent = full sync
-//!     "resource_types": ["tasks"],               // optional; currently advisory
+//!     "resource_types": ["tasks"],               // or ["mapped_tasks"] for command readback
 //!     "commands": [
 //!       { "type": "task_create",
 //!         "uuid": "<idempotency-key>",
@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::post;
 use ptask_core::event_log;
 use ptask_core::event_log::EventCtx;
-use ptask_core::tasks::{self, DoneOutcome};
+use ptask_core::tasks::{self, DoneOutcome, task_by_uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,10 +49,9 @@ pub fn router() -> Router<AppState> {
 pub struct SyncReq {
     #[serde(default)]
     pub sync_token: Option<String>,
-    /// Advisory only in v0.3.4 — accepted to match the Todoist shape so
-    /// future client code doesn't have to be rewritten when we honour it.
+    /// An exclusive "mapped_tasks" request reads back only rows in temp_id_mapping.
+    /// Other resource lists retain the ordinary cursor-based sync behavior.
     #[serde(default)]
-    #[allow(dead_code)]
     pub resource_types: Vec<String>,
     #[serde(default)]
     pub commands: Vec<Command>,
@@ -260,7 +259,12 @@ type DeltaRead =
     std::result::Result<(i64, Vec<tasks::Task>, Vec<String>), (&'static str, ptask_core::Error)>;
 
 /// The whole read half of a /sync response. Pure blocking SQLite.
-fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
+fn read_delta(
+    state: &AppState,
+    full_sync: bool,
+    since: i64,
+    mapped: Option<Vec<String>>,
+) -> DeltaRead {
     // Snapshot the cursor BEFORE reading the delta. Events committed by a
     // concurrent writer between these two reads are then re-delivered on the
     // next sync (at-least-once) instead of being skipped forever, which is
@@ -270,6 +274,9 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
     // client full-syncing against a briefly-erroring store would otherwise
     // read "no tasks" as truth and clear its local state.
     let new_cursor = event_log::current_cursor(&state.db).map_err(|e| ("cursor read", e))?;
+    if let Some(ids) = mapped {
+        return Ok((new_cursor, sync_rows(state, &ids)?, Vec::new()));
+    }
     if full_sync {
         let all = tasks::list_all(&state.db).map_err(|e| ("full-sync list", e))?;
         return Ok((new_cursor, all, Vec::new()));
@@ -278,8 +285,15 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
         event_log::changed_task_uuids_since(&state.db, since).map_err(|e| ("delta read", e))?;
     let deleted =
         event_log::deleted_task_uuids_since(&state.db, since).map_err(|e| ("tombstone read", e))?;
-    let mut rows = Vec::new();
-    for u in &delta_uuids {
+    Ok((new_cursor, sync_rows(state, &delta_uuids)?, deleted))
+}
+
+fn sync_rows(
+    state: &AppState,
+    ids: &[String],
+) -> Result<Vec<tasks::Task>, (&'static str, ptask_core::Error)> {
+    let mut rows = Vec::with_capacity(ids.len());
+    for u in ids {
         // Missing rows are delivered as tombstones. Any other read failure
         // must abort the response so its cursor cannot hide an unread update.
         match task_by_uuid(&state.db, u) {
@@ -288,7 +302,7 @@ fn read_delta(state: &AppState, full_sync: bool, since: i64) -> DeltaRead {
             Err(e) => return Err(("delta task read", e)),
         }
     }
-    Ok((new_cursor, rows, deleted))
+    Ok(rows)
 }
 
 /// The auth token lookup is itself a SQLite read, so it belongs on the
@@ -479,9 +493,19 @@ async fn sync(
     // Delta: tasks touched since the supplied cursor. Full-sync sentinel "*"
     // or a missing/zero token returns everything.
     let full_sync = since == 0;
+    let mapped = (req.resource_types == ["mapped_tasks"]).then(|| {
+        temp_map
+            .values()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    });
     let read_state = state.clone();
     let (new_cursor, delta_tasks, deleted_task_uuids) =
-        match crate::blocking::db_value(move || read_delta(&read_state, full_sync, since)).await {
+        match crate::blocking::db_value(move || read_delta(&read_state, full_sync, since, mapped))
+            .await
+        {
             Ok(Ok(v)) => v,
             Ok(Err((stage, e))) => return sync_read_error(stage, e),
             Err(_) => return sync_task_aborted("delta read"),
@@ -816,37 +840,6 @@ fn resolve_task(state: &AppState, args: &Value) -> Result<tasks::Task, anyhow::E
     Err(anyhow::anyhow!("expected args.task_uuid or args.pt_id"))
 }
 
-/// Direct fetch by UUID (no PT-N indirection).
-fn task_by_uuid(db: &ptask_core::Db, uuid: &str) -> ptask_core::Result<tasks::Task> {
-    let conn = db.get()?;
-    let row = conn.query_row(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t
-         WHERE t.id = ?1",
-        [uuid],
-        |r| {
-            Ok(tasks::Task {
-                id: r.get(0)?,
-                pt_id: r.get(1)?,
-                title: r.get(2)?,
-                description: r.get(3).unwrap_or_default(),
-                priority: r.get(4)?,
-                status: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-                deadline: r.get(8)?,
-                source_type: r.get(9)?,
-                ai_reasoning: r.get(10).unwrap_or_default(),
-                kind: r.get(11).unwrap_or_else(|_| "ship".to_string()),
-                deliverable: r.get(12).unwrap_or_default(),
-            })
-        },
-    )?;
-    Ok(row)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +853,43 @@ mod tests {
             dir,
             AppState::new(db, Default::default(), Default::default()),
         )
+    }
+
+    #[tokio::test]
+    async fn mapped_readback_returns_only_created_rows_including_on_retry() {
+        let (_dir, state) = test_state();
+        state.db.with_conn(|c| {c.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+            INSERT INTO tasks(id,title,created_at,updated_at)
+            SELECT 'seed-'||n,'existing row',datetime('now'),datetime('now') FROM seq")?; Ok(())}).unwrap();
+        for (scope, count) in [("mapped_tasks", 1), ("tasks", 1001), ("mapped_tasks", 1)] {
+            let response = sync(
+                State(state.clone()),
+                HeaderMap::new(),
+                Json(SyncReq {
+                    sync_token: Some("*".into()),
+                    resource_types: vec![scope.into()],
+                    commands: vec![Command {
+                        kind: "task_create".into(),
+                        uuid: "one-create".into(),
+                        temp_id: Some("temp".into()),
+                        args: serde_json::json!({"text":"created here"}),
+                    }],
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = body["resources"]["tasks"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            assert!(rows.iter().any(
+                |t| t["id"] == body["temp_id_mapping"]["temp"] && t["title"] == "created here"
+            ));
+            println!("{scope}: {count} rows, {} response body bytes", bytes.len());
+        }
     }
 
     #[tokio::test]
@@ -1317,12 +1347,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let (_, rows, deleted) = read_delta(&state, false, cursor).unwrap();
+        let (_, rows, deleted) = read_delta(&state, false, cursor, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, second.id);
         assert!(deleted.is_empty());
         tasks::delete_task(&state.db, &second.id, &EventCtx::test()).unwrap();
-        let (_, rows, deleted) = read_delta(&state, false, cursor).unwrap();
+        let (_, rows, deleted) = read_delta(&state, false, cursor, None).unwrap();
         assert!(rows.is_empty());
         assert_eq!(deleted, vec![second.id]);
     }

@@ -532,6 +532,20 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
     )
 }
 
+/// Direct row lookup for sync, including legacy stores with non-UUID primary keys.
+pub fn task_by_uuid(db: &Db, uuid: &str) -> Result<Task> {
+    let conn = db.get()?;
+    task_by_uuid_in(&conn, uuid)
+}
+
+fn task_by_uuid_in(conn: &rusqlite::Connection, uuid: &str) -> Result<Task> {
+    Ok(conn.query_row(
+        &format!("SELECT {TASK_COLUMNS} FROM tasks t WHERE t.id=?1"),
+        [uuid],
+        row_to_task,
+    )?)
+}
+
 fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
     let conn = db.get()?;
     let q = query.trim();
@@ -547,21 +561,13 @@ fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
             _ => b.is_ascii_hexdigit(),
         })
     {
-        let row = conn.query_row(
-            "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-             FROM tasks t
-             WHERE t.id = ?1",
-            [&q.to_ascii_lowercase()],
-            row_to_task,
-        );
+        let row = task_by_uuid_in(&conn, &q.to_ascii_lowercase());
         return match row {
             Ok(t) => Ok(t),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
+            Err(crate::Error::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
                 Err(crate::Error::Other(format!("no task with uuid {}", q)))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         };
     }
     let upper = q.to_ascii_uppercase();

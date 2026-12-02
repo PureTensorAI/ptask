@@ -15,8 +15,7 @@ use std::time::Duration;
 /// `/sync` cursor past any event id: the delta comes back empty. Mutations
 /// that only need their `sync_status` send it instead of the full-sync `*`,
 /// which made the server serialise every task (done ones included) in
-/// answer to a single `pt remote done`. `add` still full-syncs to read back
-/// the row it created.
+/// answer to a single `pt remote done`.
 const NO_DELTA_TOKEN: &str = "9223372036854775807";
 
 /// Endpoint URL — `${PTASK_SYNC_URL}` if set, else loopback.
@@ -268,7 +267,7 @@ impl RemoteClient {
         let temp_id = format!("tmp-{cmd_uuid}");
         let req = json!({
             "sync_token": "*",
-            "resource_types": ["tasks"],
+            "resource_types": ["mapped_tasks"],
             "commands": [{
                 "type": "task_create",
                 "uuid": cmd_uuid,
@@ -610,8 +609,6 @@ impl RemoteClient {
 
 #[derive(Debug, Deserialize)]
 struct SyncResp {
-    #[allow(dead_code)]
-    sync_token: String,
     resources: SyncResources,
     sync_status: BTreeMap<String, Value>,
     #[serde(default)]
@@ -946,6 +943,7 @@ mod tests {
         assert_eq!(task.title, "Resolve banking setup p4 @ops");
         let call = &calls.lock().unwrap()[0];
         assert_eq!(call["commands"][0]["type"], "task_create");
+        assert_eq!(call["resource_types"], json!(["mapped_tasks"]));
         assert!(call["commands"][0]["temp_id"].as_str().is_some());
         assert_eq!(
             call["commands"][0]["args"]["text"],
