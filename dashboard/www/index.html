@@ -1572,7 +1572,7 @@ function closePopups(){
   const pm=$('#pmenu'); pm.hidden=true; pm.innerHTML='';
   $('#confirm').hidden=true;
   $('#compose').hidden=true;
-  _editId=null; const ch=$('#compose-h'); if(ch) ch.textContent='New task';
+  _editId=null; _editInitial=null; ++_composeSession; const ch=$('#compose-h'); if(ch) ch.textContent='New task';
   if(wasOpen) restoreInvoker();
 }
 function openPriorityMenu(ev,el,id,cur){
@@ -1742,6 +1742,8 @@ $('#c-dom').addEventListener('keydown',e=>{
 });
 function openCompose(seed){
   rememberInvoker('#cap-type');
+  ++_composeSession; _editId=null; _editInitial=null;
+  $('#compose-h').textContent='New task'; $('#c-create').textContent='Create task';
   _popupOpen=true;
   const s=(seed||'').slice(0,400);
   $('#c-title').value=s; $('#c-desc').value=''; $('#c-deadline').value='';
@@ -1761,11 +1763,17 @@ async function submitCompose(ev){
   if(title.length<3){toast('title too short');$('#c-title').focus();return;}
   const description=$('#c-desc').value.trim();
   const deadline=$('#c-deadline').value||'';          // '' or YYYY-MM-DD
-  const btn=$('#c-create'); btn.disabled=true;
+  const btn=$('#c-create'); if(btn.disabled) return;
+  btn.disabled=true;
+  const session=_composeSession, editId=_editId, severity=_sev;
   try{
     let r,j;
-    if(_editId){
-      const payload={title,priority:_sev,description,deadline:deadline||null};
+    if(editId){
+      const payload={};
+      if(title!==_editInitial.title) payload.title=title;
+      if(description!==_editInitial.description) payload.description=description;
+      if(_sev!==_editInitial.priority) payload.priority=_sev;
+      if(deadline!==_editInitial.deadline) payload.deadline=deadline||null;
       if(_cdom!=='auto'){   // AUTO on edit = leave the domain untouched
         payload.labels_add=['domain:'+_cdom];
         const task=_pendingAll.find(t=>(t.pt_id||t.id)===_editId||t.id===_editId)
@@ -1773,20 +1781,19 @@ async function submitCompose(ev){
         payload.labels_remove=[...new Set(((task&&task.labels)||[])
           .filter(l=>isAnyDomainLabel(l)&&l!=='domain:'+_cdom))];
       }
-      r=await fetch('/api/tasks/'+encodeURIComponent(_editId)+'/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      if(!Object.keys(payload).length){ closePopups(); return; }
+      r=await fetch('/api/tasks/'+encodeURIComponent(editId)+'/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
       j=await r.json();
-      if(j.ok){ closePopups(); toast('✎ '+(j.pt_id||_editId)+' updated'); load(true); }
+      if(j.ok){ if(session===_composeSession) closePopups(); toast('✎ '+(j.pt_id||editId)+' updated'); load(true); }
       else { toast('✗ '+(j.error||j.message||'failed')); }
     }else{
-      /* explicit domain rides as an inline @domain: token — both backends
-         parse quick-add labels at create, no extra request needed */
-      const tok=_cdom==='auto'?'':' @domain:'+_cdom;
-      const payload={title:(tok&&title.length+tok.length<=400)?title+tok:title,priority:_sev};
+      const payload={title,priority:_sev};
+      if(_cdom!=='auto') payload.domain=_cdom;
       if(description) payload.description=description;
       if(deadline) payload.deadline=deadline;
       r=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
       j=await r.json();
-      if(j.ok){ closePopups(); toast('✓ created · P'+_sev+' '+PNAME[_sev]); load(); }
+      if(j.ok){ if(session===_composeSession) closePopups(); toast('✓ created · P'+severity+' '+PNAME[severity]); load(); }
       else { toast('✗ '+(j.error||j.message||'failed')); }
     }
   }catch(e){ toast('✗ '+e.message); }
@@ -2718,16 +2725,18 @@ $('#drawer').addEventListener('keydown',e=>{
 });
 
 /* ---- edit modal (reuses the composer) ---- */
-let _editId=null;
+let _editId=null, _editInitial=null, _composeSession=0;
 function openEdit(id){
   const t=_pendingAll.find(x=>(x.pt_id||x.id)===id||x.id===id)
         ||_recentAll.find(x=>(x.pt_id||x.id)===id||x.id===id); if(!t) return;
   rememberInvoker(`[data-id="${id}"] .pchip`);
-  _editId=id; _popupOpen=true;
+  ++_composeSession; _editId=id; _popupOpen=true;
+  $('#c-create').textContent='Save changes';
   $('#compose-h').textContent='Edit '+(t.pt_id||'task');
   $('#c-title').value=t.title; $('#c-desc').value=t.description||'';
   $('#c-deadline').value=(t.deadline_date||'');
   buildSev(t.priority);
+  _editInitial={title:$('#c-title').value.trim(),description:$('#c-desc').value.trim(),priority:_sev,deadline:$('#c-deadline').value};
   buildDom('auto');   // AUTO on edit = leave the domain untouched
   _vdest='compose';
   $('#compose').hidden=false;

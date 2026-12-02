@@ -848,6 +848,11 @@ def build_add_args(body: dict) -> tuple[list[str] | None, str | None]:
     title = title.strip()
     if not (3 <= len(title) <= 400):
         return None, "title 3-400 chars"
+    domain = body.get("domain")
+    if domain is not None:
+        if not isinstance(domain, str) or not _DOMAIN_KEY_RE.fullmatch(domain) or domain == "all":
+            return None, "invalid domain key"
+        title += " @domain:" + domain
     args = ["add"]
     pri = body.get("priority")
     if pri is not None:
@@ -1316,11 +1321,8 @@ def voice_create_task(fields: dict, transcript: str) -> tuple[bool, dict]:
     """
     title = (fields.get("title") or "").strip()
     dom = fields.get("domain")
-    if dom in allowed_voice_domains():
-        tok = f" @domain:{dom}"
-        if len(title) + len(tok) <= 400:
-            title += tok
-    body = {"title": title, "priority": fields.get("priority"),
+    body = {"title": title, "domain": dom if dom in allowed_voice_domains() else None,
+            "priority": fields.get("priority"),
             "description": fields.get("description") or None,
             "deadline": fields.get("deadline") or None}
     args, err = build_add_args({k: v for k, v in body.items() if v is not None})

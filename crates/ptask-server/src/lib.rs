@@ -3757,7 +3757,8 @@ Don't forget the sourdough.\r\n";
                     .header("authorization", &basic)
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
-                            "title": "browser-created task @web",
+                            "title": format!("{} @web", "x".repeat(395)),
+                            "domain": "eng",
                             "priority": 4
                         }))
                         .unwrap(),
@@ -3773,6 +3774,11 @@ Don't forget the sourdough.\r\n";
         let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(created["ok"].as_bool().unwrap());
         assert!(created["pt_id"].as_str().unwrap().starts_with("PT-"));
+        let labels = ptask_core::tasks::load_detail(&db, created["id"].as_str().unwrap())
+            .unwrap()
+            .labels;
+        assert!(labels.iter().any(|v| v == "domain:eng"));
+        assert!(labels.iter().any(|v| v == "web"));
     }
 
     /// /api/stats flux: per-window added split by INTENT — `human` =

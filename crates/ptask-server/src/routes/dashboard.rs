@@ -1307,6 +1307,7 @@ fn act_edit_blocking(
 #[derive(Deserialize)]
 struct CreateBody {
     title: String,
+    domain: Option<String>,
     description: Option<String>,
     priority: Option<i64>,
     deadline: Option<String>,
@@ -1342,7 +1343,13 @@ fn api_create_blocking(state: AppState, headers: HeaderMap, body: CreateBody) ->
         Ok(q) => q,
         Err(e) => return jerr(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let (mut new, ext) = q.task_parts("manual");
+    let (mut new, mut ext) = q.task_parts("manual");
+    if let Some(domain) = body.domain {
+        if !ptask_core::config::valid_domain_key(&domain) {
+            return jerr(StatusCode::BAD_REQUEST, "invalid domain key");
+        }
+        ext.labels.push(format!("domain:{domain}"));
+    }
     if let Some(description) = body.description {
         new.description = description;
     }

@@ -1319,12 +1319,12 @@ class VoiceCreateTests(unittest.TestCase):
         finally:
             server.DASH_DOMAINS = saved
 
-    def test_token_dropped_rather_than_overflowing_the_title(self):
+    def test_domain_survives_a_full_length_title(self):
         title = "x" * 396          # 396 + len(" @domain:eng")=12 -> 408 > 400
         _, _, args = self._capture_argv(
             {"title": title, "priority": 2, "domain": "eng",
              "reason": "", "description": "", "deadline": None})
-        self.assertEqual(args[-1], title)
+        self.assertEqual(args[-1], title + " @domain:eng")
 
     def test_pt_failure_is_reported_not_swallowed(self):
         real = server.pt_exec
