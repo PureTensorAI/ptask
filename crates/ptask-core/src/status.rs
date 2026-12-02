@@ -31,7 +31,7 @@ impl Status {
             "done" => Ok(Status::Done),
             "dismissed" => Ok(Status::Dismissed),
             "blocked" => Ok(Status::Blocked),
-            other => Err(Error::Other(format!("unknown status {:?}", other))),
+            other => Err(Error::InvalidStatus(other.into())),
         }
     }
 

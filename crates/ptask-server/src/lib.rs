@@ -807,6 +807,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_read_filters_are_client_errors() {
+        let app = router(AppState::new(
+            open_test_db(),
+            Default::default(),
+            Default::default(),
+        ));
+        for path in [
+            "/next?limt=1",
+            "/resolve?query=foo&include_termnal=true",
+            "/list?filtr=p2",
+            "/list?status=closd",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn list_with_a_deeply_nested_filter_is_400_not_an_abort() {
         // SRV-1: /list handed the filter to a recursive parser on a 2 MiB
         // blocking-pool thread; ~1000 nested parens overflowed it and aborted

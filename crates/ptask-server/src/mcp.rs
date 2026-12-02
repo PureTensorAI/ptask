@@ -84,6 +84,7 @@ fn with_claim(mut v: serde_json::Value, claim: &ptask_core::claims::Claim) -> se
 // ------------------------------------------------------------------ args
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DoneArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -111,6 +112,7 @@ pub struct DoneArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DismissArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -120,6 +122,7 @@ pub struct DismissArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NoteArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring
     /// (a done or dismissed task by PT-N or uuid).
@@ -129,12 +132,14 @@ pub struct NoteArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IdArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -146,6 +151,7 @@ pub struct ClaimArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HeartbeatArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -159,6 +165,7 @@ pub struct HeartbeatArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -172,6 +179,7 @@ pub struct ReleaseArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DependArg {
     /// The dependent task (PT-N, number, uuid, or title substring).
     pub task: String,
@@ -183,6 +191,7 @@ pub struct DependArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NextArg {
     /// Max tasks to return (default 10).
     #[serde(default)]
@@ -190,6 +199,7 @@ pub struct NextArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListArg {
     /// Filter DSL, e.g. "(today | overdue) & p4" or "#infra & @ops". Omit for all pending.
     #[serde(default)]
@@ -200,6 +210,7 @@ pub struct ListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddArg {
     /// Task text. Quick-add tokens parse inline: p1-p5, @label, #project,
     /// ~30m, due:YYYY-MM-DD, deadline phrases ("by friday").
@@ -234,6 +245,7 @@ pub struct AddArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CriteriaArg {
     /// Task handle: PT-N, bare number, task uuid, or a title substring.
     pub id: String,
@@ -252,6 +264,7 @@ pub struct CriteriaArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MergeArg {
     /// The duplicate (open): PT-N, bare number, task uuid, or title substring.
     pub duplicate: String,
@@ -263,6 +276,7 @@ pub struct MergeArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EditArg {
     /// Task handle: PT-N, uuid, or title substring.
     pub id: String,
@@ -285,6 +299,7 @@ pub struct EditArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureArg {
     /// Raw commitment/idea/incident text for the distillation inbox.
     pub text: String,
@@ -300,6 +315,7 @@ pub struct CaptureArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArg {
     /// Free text over titles + descriptions: every word must match;
     /// punctuation and AND/OR/NOT are plain text; a trailing * matches a prefix.
@@ -309,6 +325,7 @@ pub struct SearchArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FluxArg {
     /// Window in minutes (default 1440 = 24h; max 129600 = 90d).
     #[serde(default)]
@@ -316,6 +333,7 @@ pub struct FluxArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DigestArg {
     /// Lookback window in days (default 7).
     #[serde(default)]
@@ -351,6 +369,7 @@ pub struct ApprovalRequestArg {
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalListArg {
     /// pending (default) | approved | rejected | withdrawn | expired | revoked | all
     #[serde(default)]
@@ -358,12 +377,14 @@ pub struct ApprovalListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalIdArg {
     /// AP-n or the row uuid.
     pub id: String,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalListArg {
     /// Include achieved and abandoned goals (default: active only).
     #[serde(default)]
@@ -371,12 +392,14 @@ pub struct GoalListArg {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalIdArg {
     /// G-n or the row uuid.
     pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalLinkArg {
     /// Task handle: PT-N, uuid, or title substring.
     pub task: String,
@@ -590,8 +613,10 @@ impl PtaskMcp {
         let db = self.db.clone();
         let ctx = self.ctx();
         on_blocking(move || {
-            if claim_next
-                && let Some(m) = lease_minutes
+            if !claim_next && lease_minutes.is_some() {
+                return Err(domain_err("lease_minutes requires claim_next=true"));
+            }
+            if let Some(m) = lease_minutes
                 && !(1..=ptask_core::claims::MAX_LEASE_MINUTES).contains(&m)
             {
                 return Err(domain_err(format!(
@@ -2088,6 +2113,40 @@ mod tests {
         // A plain unrelated add has no possible_duplicates key.
         let other = text(add("Renew the office lease", false).await.unwrap());
         assert!(other.get("possible_duplicates").is_none());
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_unknown_fields_and_orphan_lease() {
+        assert!(
+            serde_json::from_value::<DoneArg>(serde_json::json!({
+                "id": "PT-1", "expected_deadine": ""
+            }))
+            .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("mcp.db")).unwrap();
+        let task = ptask_core::tasks::create(
+            &db,
+            ptask_core::NewTask::minimal("stay open"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let cursor = ptask_core::event_log::current_cursor(&db).unwrap();
+        let args =
+            serde_json::from_value(serde_json::json!({"id":task.id, "lease_minutes":2})).unwrap();
+        assert!(
+            PtaskMcp::new(db.clone(), "tester".into())
+                .task_done(Parameters(args))
+                .await
+                .is_err()
+        );
+        assert_eq!(ptask_core::event_log::current_cursor(&db).unwrap(), cursor);
+        assert_eq!(
+            ptask_core::tasks::resolve_for_lookup(&db, &task.id, false)
+                .unwrap()
+                .status,
+            "todo"
+        );
     }
 
     #[tokio::test]

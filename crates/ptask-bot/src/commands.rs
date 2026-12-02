@@ -235,8 +235,33 @@ fn done_reply(db: &Db, query: &str, ctx: &EventCtx) -> Result<String> {
     })
 }
 
+fn next_limit(rest: &str) -> Option<usize> {
+    match rest.trim() {
+        "" => Some(10),
+        arg => arg
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(50)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn next_limit_distinguishes_missing_from_invalid() {
+    assert_eq!(next_limit(""), Some(10));
+    assert_eq!(next_limit(" 3 "), Some(3));
+    assert_eq!(next_limit("100"), Some(50));
+    for arg in ["0", "two", "-1", "2 3"] {
+        assert_eq!(next_limit(arg), None);
+    }
+}
+
 async fn handle_next(bot: &Bot, chat_id: ChatId, db: &Db, rest: &str) -> Result<()> {
-    let limit: usize = rest.trim().parse().unwrap_or(10).min(50);
+    let Some(limit) = next_limit(rest) else {
+        send(bot, chat_id, "usage: /next [positive task count]").await?;
+        return Ok(());
+    };
     let rows = match ptask_core::dag::next_ready(db, limit) {
         Ok(r) => r,
         Err(e) => {
