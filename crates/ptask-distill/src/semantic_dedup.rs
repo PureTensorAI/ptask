@@ -103,15 +103,7 @@ mod tests {
         }
     }
 
-    fn load_or_skip() -> Option<Embedder> {
-        let dir = crate::embeddings::cached_model_dir()?;
-        Embedder::from_files(
-            &dir.join("config.json"),
-            &dir.join("tokenizer.json"),
-            &dir.join("model.safetensors"),
-        )
-        .ok()
-    }
+    use crate::embeddings::load_or_skip;
 
     #[test]
     fn find_duplicate_empty_candidates_returns_none() {
