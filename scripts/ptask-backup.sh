@@ -30,6 +30,11 @@ REMOTE="${PTASK_BACKUP_REMOTE:-backup-host:/var/backups/ptask}"
 OFFSITE="${PTASK_BACKUP_OFFSITE:-dr-host:dr-backup/ptask}"
 RETAIN_DAYS="${PTASK_BACKUP_RETAIN:-30}"
 
+if [[ ! $RETAIN_DAYS =~ ^0*[1-9][0-9]*$ ]]; then
+    echo "ptask-backup: PTASK_BACKUP_RETAIN must be a positive number of days" >&2
+    exit 1
+fi
+
 if [ ! -f "$DB" ]; then
     echo "ptask-backup: source DB not found: $DB" >&2
     exit 1
@@ -125,13 +130,13 @@ upload_leg() {
         return 1
     fi
     [ "$rc" -eq 0 ] || return 1
-    # Retention prune. `-mtime +N` means strictly older than N days.
+    # Retention prune once N full days have elapsed.
     rssh "$host" \
         "find '$dir' -maxdepth 1 -type f \
-         \\( \\( -name 'ptask-tasks-*.db' -mtime +$((RETAIN_DAYS - 1)) \\) \
+         \\( \\( -name 'ptask-tasks-*.db' ! -mtime '-$RETAIN_DAYS' \\) \
          -o \\( -name 'ptask-tasks-*.db.partial*' -mmin +720 \\) \\) -delete" || return 1
     retained=$(rssh "$host" \
-        "find '$dir' -maxdepth 1 -type f -name 'ptask-tasks-*.db' | wc -l") || return 1
+        "files=\$(find '$dir' -maxdepth 1 -type f -name 'ptask-tasks-*.db' -printf x) && echo \${#files}") || return 1
     echo "ptask-backup: $label ok $host:$final (${SIZE} bytes, ${retained} backups retained)"
 }
 

@@ -188,6 +188,44 @@ class BackupLegsTests(unittest.TestCase):
         self.assertEqual(len(list(self.near.glob("ptask-tasks-*.db"))), 1)
         self.assertIn("FAILED leg(s): off-site", r.stderr)
 
+    def test_invalid_retention_preserves_existing_backups(self):
+        for target in (self.near, self.dr):
+            old = target / "ptask-tasks-2020-01-01.db"
+            old.write_bytes(b"existing backup")
+            backdate(old, days=60)
+        for retain in ("0", "-2", "1+1", "typo"):
+            with self.subTest(retain=retain):
+                r = self.sb.run("ptask-backup.sh", PTASK_BACKUP_RETAIN=retain, **self.env)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("PTASK_BACKUP_RETAIN", r.stderr)
+                self.assertEqual(self.sb.calls(), [])
+                for target in (self.near, self.dr):
+                    self.assertEqual((target / "ptask-tasks-2020-01-01.db").read_bytes(),
+                                     b"existing backup")
+
+    def test_retained_count_failure_fails_that_leg(self):
+        find = self.sb.bin / "find"
+        find.write_text(
+            "#!/bin/sh\n"
+            'case "$* " in *" -delete "*) ;; *"/near "*) exit 1 ;; esac\n'
+            f'exec "{shutil.which("find")}" "$@"\n'
+        )
+        find.chmod(0o700)
+        r = self.sb.run("ptask-backup.sh", **self.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAILED leg(s): nearby", r.stderr)
+        self.assertIn("offsite ok", r.stdout)
+
+    def test_retention_in_days_uses_decimal_and_keeps_the_boundary(self):
+        for name, days in (("keep", 7), ("prune", 8)):
+            path = self.near / f"ptask-tasks-{name}.db"
+            path.touch()
+            backdate(path, days=days, hours=1)
+        r = self.sb.run("ptask-backup.sh", PTASK_BACKUP_RETAIN="08", **self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.near / "ptask-tasks-keep.db").exists())
+        self.assertFalse((self.near / "ptask-tasks-prune.db").exists())
+
     def test_both_legs_ok(self):
         r = self.sb.run("ptask-backup.sh", **self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
