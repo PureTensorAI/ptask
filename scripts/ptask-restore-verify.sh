@@ -70,6 +70,7 @@
 set -euo pipefail
 
 MODE=full
+if (( $# > 1 )); then echo "usage: ptask-restore-verify.sh [--replica-only]" >&2; exit 64; fi
 case "${1:-}" in
     "") ;;
     --replica-only) MODE=replica ;;
@@ -193,7 +194,7 @@ say() { echo "ptask-restore-verify: $*"; }
 fail() { echo "ptask-restore-verify: FAIL — $*" >&2; }
 die() { fail "$@"; exit 1; }
 
-LIVE="file:$DB?mode=ro"
+LIVE=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro")' "$DB")
 
 live_count=$(sqlite3 "$LIVE" "SELECT COUNT(*) FROM tasks") || die "cannot read live DB $DB"
 live_bytes=$(sqlite3 "$LIVE" \

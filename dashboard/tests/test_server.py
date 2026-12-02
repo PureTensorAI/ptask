@@ -112,6 +112,21 @@ class DeadlineTests(unittest.TestCase):
 
 
 class JournalCursorTests(unittest.TestCase):
+    def test_read_only_path_with_uri_delimiters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tasks #1?%.db"
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE marker(id INTEGER)")
+            con.close()
+            with mock.patch.object(server, "DB_PATH", str(path)):
+                con = server.connect()
+                try:
+                    self.assertEqual(con.execute("SELECT count(*) FROM marker").fetchone()[0], 0)
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        con.execute("INSERT INTO marker VALUES (1)")
+                finally:
+                    con.close()
+
     def test_cursor_tracks_the_event_log_and_tolerates_absence(self):
         con = sqlite3.connect(":memory:")
         self.assertIsNone(server.journal_cursor(con))  # no table yet

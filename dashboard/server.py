@@ -357,7 +357,7 @@ def host_allowed(value: str | None, extra=None) -> bool:
 # --------------------------------------------------------------------------- db
 def connect():
     """Fresh read-only connection (cheap; safe for the threading server)."""
-    uri = "file:%s?mode=ro" % DB_PATH
+    uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=True)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=4000")

@@ -334,6 +334,14 @@ class RestoreDrillTests(unittest.TestCase):
         )
 
     # -- passes -------------------------------------------------------------
+    def test_replica_verifies_live_filename_with_uri_delimiters(self):
+        self.healthy_backups()
+        path = self.sb.live.with_name("tasks #1?%.db")
+        self.sb.live.rename(path)
+        result = self.drill("--replica-only", PTASK_DB=str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.drill("--replica-only", "--unknown").returncode, 64)
+
     def test_healthy_backups_pass(self):
         self.healthy_backups()
         r = self.drill()
