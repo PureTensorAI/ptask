@@ -302,6 +302,16 @@ fn json_flag_is_honoured_by_remote_verbs() {
         pt.json(&full)
     };
 
+    let from_env = pt
+        .command("test", &["--json", "remote", "version"])
+        .env("PTASK_SYNC_URL", url)
+        .output()
+        .unwrap();
+    assert!(from_env.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&from_env.stdout).unwrap()["in_sync"],
+        true
+    );
     let added = remote(&["add", "Remote chore p4"]);
     assert_eq!(added["pt_id"], "PT-2", "{added:#}");
     assert_eq!(remote(&["list"]).as_array().unwrap().len(), 2);

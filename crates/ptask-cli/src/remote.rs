@@ -906,18 +906,6 @@ mod tests {
         (format!("http://{addr}"), calls)
     }
 
-    #[test]
-    fn default_url_uses_env() {
-        // Use SAFETY: tests don't run concurrently with the env probe.
-        unsafe {
-            std::env::set_var("PTASK_SYNC_URL", "http://override.example/");
-        }
-        assert_eq!(default_url(), "http://override.example/");
-        unsafe {
-            std::env::remove_var("PTASK_SYNC_URL");
-        }
-    }
-
     /// Spawn the mock /sync, then run `c.add` on a *dedicated* OS thread so
     /// reqwest::blocking::Client gets a fresh runtime context. The test
     /// thread itself never enters a tokio context — that avoids the

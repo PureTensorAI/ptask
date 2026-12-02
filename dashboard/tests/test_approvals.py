@@ -82,6 +82,7 @@ class ApprovalsPanelTests(unittest.TestCase):
 
     def tearDown(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
         server.PT_BIN = self.saved
         server.DECIDE_TOKEN = self.saved_token
         for k, v in self.saved_env.items():
