@@ -58,7 +58,7 @@ pub struct SyncReq {
     pub commands: Vec<Command>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub struct Command {
     #[serde(rename = "type")]
     pub kind: String,
@@ -309,6 +309,33 @@ fn authenticate_writer(
 /// Upper bound on commands per /sync request (413 beyond).
 pub const MAX_SYNC_COMMANDS: usize = 200;
 
+// Both response maps have one slot per key. Check collisions before a
+// command commits a result the client cannot distinguish from another.
+fn validate_batch_keys(commands: &[Command]) -> Result<(), &'static str> {
+    let mut by_uuid = BTreeMap::new();
+    let mut creates = BTreeMap::new();
+    for cmd in commands {
+        if cmd.uuid.trim().is_empty() {
+            return Err("command uuid must not be blank");
+        }
+        if by_uuid
+            .insert(&cmd.uuid, cmd)
+            .is_some_and(|prior| prior != cmd)
+        {
+            return Err("batch reuses a command uuid with different arguments");
+        }
+        if cmd.kind == "task_create"
+            && let Some(temp) = &cmd.temp_id
+            && creates
+                .insert(temp, &cmd.uuid)
+                .is_some_and(|prior| prior != &cmd.uuid)
+        {
+            return Err("batch reuses a temp_id for different task creates");
+        }
+    }
+    Ok(())
+}
+
 fn sync_task_aborted(stage: &str) -> axum::response::Response {
     warn!(target: "ptask::sync", stage, "sync blocking task aborted");
     (
@@ -343,6 +370,26 @@ async fn sync(
             Json(serde_json::json!({
                 "error": format!("too many commands: {} > {}", req.commands.len(), MAX_SYNC_COMMANDS)
             })),
+        )
+            .into_response();
+    }
+    let since = match req.sync_token.as_deref() {
+        None | Some("*" | "") => 0,
+        Some(token) => match token.parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid sync_token"})),
+                )
+                    .into_response();
+            }
+        },
+    };
+    if let Err(message) = validate_batch_keys(&req.commands) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": message})),
         )
             .into_response();
     }
@@ -431,13 +478,7 @@ async fn sync(
 
     // Delta: tasks touched since the supplied cursor. Full-sync sentinel "*"
     // or a missing/zero token returns everything.
-    let (full_sync, since): (bool, i64) = match req.sync_token.as_deref() {
-        None | Some("*") | Some("") => (true, 0),
-        Some(s) => {
-            let parsed = s.parse().unwrap_or(0);
-            (parsed <= 0, parsed)
-        }
-    };
+    let full_sync = since == 0;
     let read_state = state.clone();
     let (new_cursor, delta_tasks, deleted_task_uuids) =
         match crate::blocking::db_value(move || read_delta(&read_state, full_sync, since)).await {
@@ -487,11 +528,8 @@ fn apply_command(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("task_create: args.text required"))?;
-            let source_type = cmd
-                .args
-                .get("source_type")
-                .and_then(Value::as_str)
-                .unwrap_or("sync");
+            let source_type =
+                optional_string(&cmd.args, "task_create", "source_type")?.unwrap_or("sync");
             let (new, ext) = ptask_core::quickadd::parse(text)?.task_parts(source_type);
             let t = tasks::create_with_extensions(&state.db, new, ext, &sync_ctx(actor, cmd))?;
             let payload = serde_json::to_value(&t)?;
@@ -513,7 +551,7 @@ fn apply_command(
                     ));
                 }
             };
-            let note = note_arg(&cmd.args, "task_done")?;
+            let note = optional_string(&cmd.args, "task_done", "note")?;
             let task = tasks::expect_deadline(resolve_task(state, &cmd.args)?, expected)?;
             let outcome = tasks::mark_done_noted(&state.db, &task, note, &sync_ctx(actor, cmd))?;
             let (event_type, mut payload) = match outcome {
@@ -594,8 +632,8 @@ fn apply_command(
         }
         "task_retext" => {
             let task = resolve_task(state, &cmd.args)?;
-            let title = cmd.args.get("title").and_then(Value::as_str);
-            let description = cmd.args.get("description").and_then(Value::as_str);
+            let title = optional_string(&cmd.args, "task_retext", "title")?;
+            let description = optional_string(&cmd.args, "task_retext", "description")?;
             if title.is_none() && description.is_none() {
                 return Err(anyhow::anyhow!(
                     "task_retext: at least one of args.title / args.description required"
@@ -619,7 +657,7 @@ fn apply_command(
             ))
         }
         "task_dismiss" => {
-            let note = note_arg(&cmd.args, "task_dismiss")?;
+            let note = optional_string(&cmd.args, "task_dismiss", "note")?;
             let task = resolve_task(state, &cmd.args)?;
             tasks::dismiss_noted(&state.db, &task.id, note, &sync_ctx(actor, cmd))?;
             let mut payload = serde_json::json!({ "task_uuid": task.id, "status": "dismissed" });
@@ -696,11 +734,11 @@ fn apply_command(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ptask_core::Error::Other("task_depend needs args.on".into()))?;
             let on_task = resolve_query(state, on)?;
-            let clear = cmd
-                .args
-                .get("clear")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let clear = match cmd.args.get("clear") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => anyhow::bail!("task_depend: args.clear must be a boolean"),
+            };
             if clear {
                 tasks::remove_dependency(&state.db, &task.id, &on_task.id, &sync_ctx(actor, cmd))?;
             } else {
@@ -740,13 +778,16 @@ fn apply_command(
     }
 }
 
-/// The optional `note` arg of a closing command: absent or null is no note,
-/// a string is the evidence (validated by the core), anything else an error.
-fn note_arg<'a>(args: &'a Value, kind: &str) -> Result<Option<&'a str>, anyhow::Error> {
-    match args.get("note") {
+/// Remote clients omit optional strings or send JSON null when a field is unset.
+fn optional_string<'a>(
+    args: &'a Value,
+    kind: &str,
+    key: &str,
+) -> Result<Option<&'a str>, anyhow::Error> {
+    match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(anyhow::anyhow!("{kind}: args.note must be a string")),
+        Some(_) => Err(anyhow::anyhow!("{kind}: args.{key} must be a string")),
     }
 }
 
@@ -758,12 +799,19 @@ fn resolve_query(state: &AppState, query: &str) -> Result<tasks::Task, anyhow::E
 }
 
 fn resolve_task(state: &AppState, args: &Value) -> Result<tasks::Task, anyhow::Error> {
-    if let Some(s) = args.get("task_uuid").and_then(Value::as_str) {
-        return Ok(task_by_uuid(&state.db, s)?);
+    let uuid = optional_string(args, "task selector", "task_uuid")?;
+    let pt_id = optional_string(args, "task selector", "pt_id")?;
+    if let Some(id) = uuid {
+        let task = task_by_uuid(&state.db, id)?;
+        if let Some(query) = pt_id
+            && tasks::resolve(&state.db, query)?.id != task.id
+        {
+            anyhow::bail!("args.task_uuid and args.pt_id identify different tasks");
+        }
+        return Ok(task);
     }
-    if let Some(s) = args.get("pt_id").and_then(Value::as_str) {
-        let t = tasks::resolve(&state.db, s)?;
-        return Ok(t);
+    if let Some(query) = pt_id {
+        return Ok(tasks::resolve(&state.db, query)?);
     }
     Err(anyhow::anyhow!("expected args.task_uuid or args.pt_id"))
 }
@@ -888,6 +936,95 @@ mod tests {
             args: serde_json::json!({"task_uuid": task.id}),
         };
         assert!(apply_command(&state, &cmd, "test").is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_sync_envelope_refuses_the_batch_before_writing() {
+        let (_dir, state) = test_state();
+        for (cursor, second) in [
+            ("bogus", create_cmd("b", "b", "two")),
+            ("-1", create_cmd("b", "b", "two")),
+            ("*", create_cmd("a", "b", "two")),
+            ("*", create_cmd("b", "a", "two")),
+            ("*", create_cmd(" ", "b", "two")),
+        ] {
+            let req = SyncReq {
+                sync_token: Some(cursor.into()),
+                resource_types: vec![],
+                commands: vec![create_cmd("a", "a", "one"), second],
+            };
+            let resp = sync(State(state.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(task_count(&state), 0);
+        }
+        let cmds = vec![create_cmd("a", "a", "one"), create_cmd("a", "a", "one")];
+        let req = SyncReq {
+            sync_token: None,
+            resource_types: vec![],
+            commands: cmds,
+        };
+        assert_eq!(
+            sync(State(state.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(task_count(&state), 1);
+    }
+
+    #[test]
+    fn mistyped_sync_args_never_partially_edit_or_invert_a_dependency() {
+        let (_dir, state) = test_state();
+        let a = tasks::create(
+            &state.db,
+            tasks::NewTask::minimal("first"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let b = tasks::create(
+            &state.db,
+            tasks::NewTask::minimal("second"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let before = event_log::current_cursor(&state.db).unwrap();
+        for (kind, args) in [
+            (
+                "task_create",
+                serde_json::json!({"text":"bad source","source_type":false}),
+            ),
+            (
+                "task_retext",
+                serde_json::json!({"pt_id":a.pt_id,"title":"partial","description":42}),
+            ),
+            (
+                "task_depend",
+                serde_json::json!({"pt_id":a.pt_id,"on":b.pt_id,"clear":"true"}),
+            ),
+            (
+                "task_priority",
+                serde_json::json!({"pt_id":a.pt_id,"task_uuid":123,"priority":5}),
+            ),
+            (
+                "task_priority",
+                serde_json::json!({"pt_id":a.pt_id,"task_uuid":b.id,"priority":5}),
+            ),
+        ] {
+            let cmd = Command {
+                kind: kind.into(),
+                uuid: "bad".into(),
+                temp_id: None,
+                args,
+            };
+            assert!(matches!(
+                apply_one(&state, &cmd, "test"),
+                CommandOutcome::Failed(_)
+            ));
+            assert_eq!(event_log::current_cursor(&state.db).unwrap(), before);
+        }
     }
 
     fn create_cmd(uuid: &str, temp_id: &str, text: &str) -> Command {

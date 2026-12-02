@@ -88,6 +88,8 @@ the environment variable is set on the client node.
 | `commands[].uuid` | client-generated, idempotency key, scoped to the authenticated client. Replaying the *same* command (same `type`, `args` and `temp_id`) returns `"ok"` (with its `temp_id_mapping`) without re-applying; the same uuid with a different type, args or temp_id is a per-command error and nothing is applied. A uuid starting with `capture` (any case) is reserved for the capture lane and is a per-command error. |
 | `commands[].temp_id` | optional client-side handle; mapped to the real `task_uuid` in the response. |
 
+A malformed cursor, a blank command UUID, conflicting commands with the same UUID, or distinct creates sharing a temp ID cause HTTP 400 before any command in the batch runs. Identical retries with the same UUID are accepted.
+
 ### Response
 
 ```json
