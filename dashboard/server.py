@@ -903,10 +903,9 @@ def build_edit_args(tid: str, body: dict) -> tuple[list[str] | None, str | None]
 
     Mirrors the Rust route's EditBody contract: title/description replace,
     deadline present-as-string sets / present-as-null clears / absent leaves
-    untouched, labels_add/labels_remove edit the label set. `priority` is NOT
-    handled here — `pt edit` has no priority flag, the route delegates it to
-    `pt priority` separately. Returns (None, None) when the body carries no
-    field this builder owns.
+    untouched, labels_add/labels_remove edit the label set. The route adds a
+    validated priority to a combined edit or dispatches a priority-only change.
+    Returns (None, None) when the body carries no field this builder owns.
     """
     args = ["edit", tid]  # flags follow the id; a `--` here would make them positional
     title = body.get("title")
@@ -1818,17 +1817,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "priority must be an integer 1..5"}, 400)
             if args is None and level is None:
                 return self._json({"error": "no fields to edit"}, 400)
-            ok, msgs = True, []
-            if args is not None:
-                ok1, msg1 = pt_exec(args)
-                if not ok1:
-                    return self._json({"ok": False, "message": msg1}, 500)
-                ok, msgs = ok and ok1, msgs + [msg1]
-            if level is not None:
-                ok2, msg2 = pt_exec(["priority", "--", tid, str(level)])
-                ok, msgs = ok and ok2, msgs + [msg2]
-            return self._json({"ok": ok, "message": " · ".join(m for m in msgs if m)},
-                              200 if ok else 500)
+            if args is None:
+                args = ["priority", "--", tid, str(level)]
+            elif level is not None:
+                args.append(f"--priority={level}")
+            ok, msg = pt_exec(args)
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 500)
 
         if u.path == "/api/tasks":
             args, err = build_add_args(body)

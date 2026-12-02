@@ -889,6 +889,9 @@ struct PriorityArgs {
 
 #[derive(clap::Args, Debug)]
 struct EditArgs {
+    /// Set priority (1..=5 or a named level) in the same edit.
+    #[arg(long, value_parser = priority::parse)]
+    priority: Option<i64>,
     /// PT-N (e.g. PT-42), bare integer (42), or title substring.
     query: String,
     /// Set deadline to an ISO date/datetime, e.g. 2026-06-16.
@@ -1102,6 +1105,11 @@ fn fingerprint_args(cmd: &Command) -> Result<String> {
             a.url
         ),
         Command::Done(a) => fingerprint_done(a),
+        // Keep pre-priority edit receipts replayable after an upgrade.
+        Command::Edit(a) if a.priority.is_none() => format!(
+            "Edit(EditArgs {{ query: {:?}, deadline: {:?}, clear_deadline: {:?}, title: {:?}, desc: {:?}, label: {:?}, unlabel: {:?} }})",
+            a.query, a.deadline, a.clear_deadline, a.title, a.desc, a.label, a.unlabel
+        ),
         Command::Dismiss(a) if a.note.is_none() => {
             format!("Dismiss(DismissArgs {{ query: {:?} }})", a.query)
         }
@@ -2289,9 +2297,9 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
     let has_deadline = a.deadline.is_some() || a.clear_deadline;
     let has_text = a.title.is_some() || a.desc.is_some();
     let has_labels = !a.label.is_empty() || !a.unlabel.is_empty();
-    if !has_deadline && !has_text && !has_labels {
+    if !has_deadline && !has_text && !has_labels && a.priority.is_none() {
         anyhow::bail!(
-            "nothing to edit; use --deadline DATE | --clear-deadline | --title T | --desc D | --label L | --unlabel L"
+            "nothing to edit; use --deadline DATE | --clear-deadline | --title T | --desc D | --label L | --unlabel L | --priority P"
         );
     }
     let task = tasks::resolve(db, &a.query).map_err(anyhow::Error::msg)?;
@@ -2304,12 +2312,11 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
             deadline: has_deadline.then_some(a.deadline.as_deref()),
             labels_add: &a.label,
             labels_remove: &a.unlabel,
-            ..Default::default()
+            priority: a.priority,
         },
         &cli_ctx(),
     )?;
-    // Only the deadline feeds a score (urgency); a text-only edit needs no rescore.
-    let note = if has_deadline {
+    let note = if has_deadline || a.priority.is_some() {
         match ptask_core::scoring::run_once(db, false) {
             Ok(r) => format!(" · rescored {}", r.tasks_scored),
             Err(e) => {
@@ -2328,6 +2335,9 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
         String::new()
     };
     let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = a.priority {
+        parts.push(format!("priority {p}"));
+    }
     if has_deadline {
         // Report what was stored (normalised), not the raw input; `--deadline
         // ''` clears too, so an empty date is never reported as set.
@@ -5549,6 +5559,7 @@ mod tests {
                 deadline: Some("not-a-date".into()),
                 clear_deadline: false,
                 title: Some("changed title".into()),
+                priority: None,
                 desc: None,
                 label: vec![],
                 unlabel: vec![],

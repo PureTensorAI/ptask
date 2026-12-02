@@ -458,7 +458,7 @@ class EditFailureTests(unittest.TestCase):
                 response.read()
                 self.assertEqual(response.status, 500)
                 self.assertEqual(execute.call_count, 1)
-                self.assertEqual(execute.call_args.args[0][0], "edit")
+                execute.assert_called_once_with(["edit", "PT-1", "--clear-deadline", "--priority=4"])
         finally:
             connection.close()
             httpd.shutdown()
