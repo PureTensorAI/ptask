@@ -62,6 +62,9 @@ pub struct Command {
     #[serde(rename = "type")]
     pub kind: String,
     pub uuid: String,
+    /// Snapshot precondition for a fresh completion, outside the durable command identity.
+    #[serde(default)]
+    pub observed_deadline: Option<String>,
     #[serde(default)]
     pub temp_id: Option<String>,
     #[serde(default)]
@@ -73,6 +76,8 @@ pub struct SyncResp {
     pub sync_token: String,
     pub resources: Resources,
     pub sync_status: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub completion_results: BTreeMap<String, DoneOutcome>,
     pub temp_id_mapping: BTreeMap<String, String>,
     /// Tombstones: task uuids deleted since the client's cursor. Empty on
     /// full sync (the full task set replaces client state wholesale).
@@ -198,7 +203,7 @@ enum CommandOutcome {
     /// The idempotency lookup itself failed — surface, never fall through.
     LookupFailed(String),
     /// Already executed; carries the replayed temp_id → task_uuid mapping.
-    Replayed(Option<(String, String)>),
+    Replayed(Option<(String, String)>, Option<DoneOutcome>),
     Applied {
         task_uuid: Option<String>,
         temp: Option<(String, String)>,
@@ -222,7 +227,7 @@ fn apply_one(state: &AppState, cmd: &Command, actor: &str) -> CommandOutcome {
     match prior_command(state, cmd, actor) {
         Ok(Prior::None) => {}
         Ok(Prior::Replay(event)) => {
-            return CommandOutcome::Replayed(replay_temp_mapping(cmd, &event));
+            return replay(cmd, &event);
         }
         Ok(Prior::Conflict(e)) => return CommandOutcome::Failed(e),
         Err(e) => {
@@ -248,7 +253,7 @@ fn apply_one(state: &AppState, cmd: &Command, actor: &str) -> CommandOutcome {
         // lookup too and commit first; this attempt then rolled back on
         // UNIQUE(pt_event_log.uuid). It was applied: answer as the replay.
         Err(e) => match prior_command(state, cmd, actor) {
-            Ok(Prior::Replay(event)) => CommandOutcome::Replayed(replay_temp_mapping(cmd, &event)),
+            Ok(Prior::Replay(event)) => replay(cmd, &event),
             _ => CommandOutcome::Failed(format!("{}", e)),
         },
     }
@@ -329,6 +334,9 @@ fn validate_batch_keys(commands: &[Command]) -> Result<(), &'static str> {
     let mut by_uuid = BTreeMap::new();
     let mut creates = BTreeMap::new();
     for cmd in commands {
+        if cmd.observed_deadline.is_some() && cmd.kind != "task_done" {
+            return Err("observed_deadline is only valid for task_done");
+        }
         if cmd.uuid.trim().is_empty() {
             return Err("command uuid must not be blank");
         }
@@ -409,6 +417,7 @@ async fn sync(
     }
     let mut status: BTreeMap<String, Value> = BTreeMap::new();
     let mut temp_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut completion_results = BTreeMap::new();
     // Priority, deadline and reopen feed the composite score. Rescore once
     // after the batch (parity with local `pt priority`/`edit`/`reopen`), not
     // once per command: each pass rewrites every active row under the write
@@ -465,13 +474,22 @@ async fn sync(
             CommandOutcome::LookupFailed(e) | CommandOutcome::Failed(e) => {
                 status.insert(cmd_uuid, serde_json::json!({ "error": e }));
             }
-            CommandOutcome::Replayed(temp) => {
+            CommandOutcome::Replayed(temp, receipt) => {
+                if let Some(result) = receipt {
+                    completion_results.insert(cmd_uuid.clone(), result);
+                }
                 if let Some((temp_id, task_uuid)) = temp {
                     temp_map.insert(temp_id, task_uuid);
                 }
                 status.insert(cmd_uuid, Value::String("ok".into()));
             }
-            CommandOutcome::Applied { temp, .. } => {
+            CommandOutcome::Applied { temp, payload, .. } => {
+                if let Some(result) = completion_receipt(
+                    &payload.event_type,
+                    payload.payload.get("next_deadline").and_then(Value::as_str),
+                ) {
+                    completion_results.insert(cmd_uuid.clone(), result);
+                }
                 if let Some((temp_id, tu)) = temp {
                     temp_map.insert(temp_id, tu);
                 }
@@ -517,6 +535,7 @@ async fn sync(
             sync_token: new_cursor.to_string(),
             resources: Resources { tasks: delta_tasks },
             sync_status: status,
+            completion_results,
             temp_id_mapping: temp_map,
             deleted_task_uuids,
         }),
@@ -527,6 +546,23 @@ async fn sync(
 struct EventPayload {
     event_type: String,
     payload: Value,
+}
+
+fn completion_receipt(event_type: &str, next_deadline: Option<&str>) -> Option<DoneOutcome> {
+    match event_type {
+        "task.completed" => Some(DoneOutcome::Completed),
+        "task.recurrence_advanced" => next_deadline.map(|d| DoneOutcome::Advanced {
+            next_deadline: d.into(),
+        }),
+        _ => None,
+    }
+}
+
+fn replay(cmd: &Command, event: &event_log::LoggedEvent) -> CommandOutcome {
+    CommandOutcome::Replayed(
+        replay_temp_mapping(cmd, event),
+        completion_receipt(&event.event_type, event.next_deadline.as_deref()),
+    )
 }
 
 fn replay_temp_mapping(cmd: &Command, event: &event_log::LoggedEvent) -> Option<(String, String)> {
@@ -576,7 +612,10 @@ fn apply_command(
                 }
             };
             let note = optional_string(&cmd.args, "task_done", "note")?;
-            let task = tasks::expect_deadline(resolve_task(state, &cmd.args)?, expected)?;
+            let task = tasks::expect_deadline(
+                resolve_task(state, &cmd.args)?,
+                expected.or(cmd.observed_deadline.as_deref()),
+            )?;
             let outcome = tasks::mark_done_noted(&state.db, &task, note, &sync_ctx(actor, cmd))?;
             let (event_type, mut payload) = match outcome {
                 DoneOutcome::Completed => (
@@ -874,6 +913,7 @@ mod tests {
                     commands: vec![Command {
                         kind: "task_create".into(),
                         uuid: "one-create".into(),
+                        observed_deadline: None,
                         temp_id: Some("temp".into()),
                         args: serde_json::json!({"text":"created here"}),
                     }],
@@ -918,6 +958,7 @@ mod tests {
                     commands: vec![Command {
                         kind: "task_edit".into(),
                         uuid: "invalid-deadline".into(),
+                        observed_deadline: None,
                         temp_id: None,
                         args: serde_json::json!({"task_uuid": task.id, "deadline": value}),
                     }],
@@ -950,6 +991,7 @@ mod tests {
                     "invalid-deadline"
                 }
                 .into(),
+                observed_deadline: None,
                 temp_id: None,
                 args: serde_json::json!({"task_uuid": task.id, "deadline": deadline}),
             };
@@ -965,6 +1007,7 @@ mod tests {
         let cmd = Command {
             kind: "task_edit".into(),
             uuid: "missing-deadline".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({"task_uuid": task.id}),
         };
@@ -1049,6 +1092,7 @@ mod tests {
             let cmd = Command {
                 kind: kind.into(),
                 uuid: "bad".into(),
+                observed_deadline: None,
                 temp_id: None,
                 args,
             };
@@ -1064,6 +1108,7 @@ mod tests {
         Command {
             kind: "task_create".into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: Some(temp_id.into()),
             args: serde_json::json!({ "text": text }),
         }
@@ -1071,7 +1116,7 @@ mod tests {
 
     fn outcome_ok(outcome: &CommandOutcome) -> Result<Option<(String, String)>, String> {
         match outcome {
-            CommandOutcome::Applied { temp, .. } | CommandOutcome::Replayed(temp) => {
+            CommandOutcome::Applied { temp, .. } | CommandOutcome::Replayed(temp, _) => {
                 Ok(temp.clone())
             }
             CommandOutcome::Failed(e) | CommandOutcome::LookupFailed(e) => Err(e.clone()),
@@ -1102,10 +1147,15 @@ mod tests {
         let done = |uuid: &str| Command {
             kind: "task_done".into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": t.id, "expected_deadline": "2099-01-01" }),
         };
         assert!(outcome_ok(&apply_one(&state, &done("d1"), "hal")).is_ok());
+        let mut stale = done("stale-snapshot");
+        stale.args = serde_json::json!({"task_uuid":t.id});
+        stale.observed_deadline = Some("2099-01-01".into());
+        assert!(outcome_ok(&apply_one(&state, &stale, "hal")).is_err());
         let second = outcome_ok(&apply_one(&state, &done("d2"), "hal"));
         assert!(second.is_err(), "second completion of the same occurrence");
         let after = task_by_uuid(&state.db, &t.id).unwrap();
@@ -1115,12 +1165,17 @@ mod tests {
         let plain = Command {
             kind: "task_done".into(),
             uuid: "d3".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": t.id }),
         };
         assert!(outcome_ok(&apply_one(&state, &plain, "hal")).is_ok());
         let after = task_by_uuid(&state.db, &t.id).unwrap();
         assert_eq!(after.deadline.as_deref(), Some("2099-01-03"));
+        tasks::delete_task(&state.db, &t.id, &EventCtx::test()).unwrap();
+        assert!(
+            matches!(apply_one(&state,&done("d1"),"hal"), CommandOutcome::Replayed(_,Some(DoneOutcome::Advanced{next_deadline})) if next_deadline=="2099-01-02")
+        );
     }
 
     #[test]
@@ -1133,6 +1188,7 @@ mod tests {
         let on_task = |kind: &str| Command {
             kind: kind.into(),
             uuid: "c-2".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": task_uuid }),
         };
@@ -1145,7 +1201,7 @@ mod tests {
         // The same command is still a replay.
         assert!(matches!(
             apply_one(&state, &on_task("task_dismiss"), "hal"),
-            CommandOutcome::Replayed(_)
+            CommandOutcome::Replayed(..)
         ));
 
         // task_create: same uuid, different text or temp_id.
@@ -1198,6 +1254,7 @@ mod tests {
             let cmd = Command {
                 kind: kind.into(),
                 uuid: format!("{kind}-1"),
+                observed_deadline: None,
                 temp_id: None,
                 args,
             };
@@ -1259,6 +1316,7 @@ mod tests {
         let done = Command {
             kind: "task_done".into(),
             uuid: "c-1".into(),
+            observed_deadline: None,
             temp_id: None,
             args: serde_json::json!({ "task_uuid": task_uuid }),
         };
@@ -1424,6 +1482,7 @@ mod tests {
         let cmd = |kind: &str, uuid: &str, args: Value| Command {
             kind: kind.into(),
             uuid: uuid.into(),
+            observed_deadline: None,
             temp_id: None,
             args,
         };

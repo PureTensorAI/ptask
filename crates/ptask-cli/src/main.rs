@@ -4806,22 +4806,30 @@ fn cmd_remote(c: RemoteCommand) -> Result<()> {
         }
         RemoteCommand::Done(a) => {
             let client = remote_client(a.url.as_deref())?;
-            let task = client.done(&a.query, a.note.as_deref())?;
-            emit(
-                &remote_outcome(&task, "done", serde_json::json!({})),
-                || {
-                    println!(
-                        "{}",
-                        ui::outcome(
-                            ui::Status::Ok,
-                            "done",
-                            task.pt_id.as_deref().unwrap_or_else(|| short_id(&task.id)),
-                            &task.title,
-                            "remote"
-                        )
+            let (task, result) = client.done(&a.query, a.note.as_deref())?;
+            let (verb, detail) = match &result {
+                Some(tasks::DoneOutcome::Completed) => ("done", "remote".into()),
+                Some(tasks::DoneOutcome::Advanced { next_deadline }) => {
+                    ("advanced", format!("next {next_deadline} · remote"))
+                }
+                None => ("acknowledged", "remote".into()),
+            };
+            let receipt = result
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or_else(|| serde_json::json!({"status":"acknowledged"}));
+            emit(&remote_outcome(&task, "done", receipt), || {
+                println!(
+                    "{}",
+                    ui::outcome(
+                        ui::Status::Ok,
+                        verb,
+                        task.pt_id.as_deref().unwrap_or_else(|| short_id(&task.id)),
+                        &task.title,
+                        &detail
                     )
-                },
-            )
+                )
+            })
         }
         RemoteCommand::Priority(a) => {
             let client = remote_client(a.url.as_deref())?;

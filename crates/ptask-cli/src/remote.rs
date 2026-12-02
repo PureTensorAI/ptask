@@ -291,7 +291,11 @@ impl RemoteClient {
     /// `pt remote done <query>` — accepts PT-N, bare integer, or title
     /// substring. Resolves the task on the server, then dispatches
     /// `task_done` by uuid.
-    pub fn done(&self, query: &str, note: Option<&str>) -> Result<Task> {
+    pub fn done(
+        &self,
+        query: &str,
+        note: Option<&str>,
+    ) -> Result<(Task, Option<ptask_core::tasks::DoneOutcome>)> {
         // Refuse a blank note before anything reaches the server.
         let note = ptask_core::notes::normalize_opt(note).map_err(anyhow::Error::msg)?;
         let task = self.resolve(query, false)?;
@@ -305,13 +309,14 @@ impl RemoteClient {
             "resource_types": ["tasks"],
             "commands": [{
                 "type": "task_done",
+                "observed_deadline": task.deadline.as_deref().unwrap_or(""),
                 "uuid": cmd_uuid,
                 "args": args
             }]
         });
         let resp = self.sync(&req)?;
         ensure_ok(&resp.sync_status, &cmd_uuid)?;
-        Ok(task)
+        Ok((task, resp.completion_results.get(&cmd_uuid).cloned()))
     }
 
     /// `pt remote priority <query> <level>` — set priority (1..=5) on the
@@ -612,6 +617,8 @@ impl RemoteClient {
 struct SyncResp {
     resources: SyncResources,
     sync_status: BTreeMap<String, Value>,
+    #[serde(default)]
+    completion_results: BTreeMap<String, ptask_core::tasks::DoneOutcome>,
     #[serde(default)]
     temp_id_mapping: BTreeMap<String, String>,
 }
@@ -980,7 +987,8 @@ mod tests {
             .unwrap();
         let (url, calls) = server_rt.block_on(spawn_mock_sync());
         let c = RemoteClient::with_url(&url).unwrap();
-        let task = c.done("PT-100", None).unwrap();
+        let (task, result) = c.done("PT-100", None).unwrap();
+        assert!(result.is_none(), "older server lacks a command receipt");
         assert_eq!(task.pt_id.as_deref(), Some("PT-100"));
         let calls_v = calls.lock().unwrap();
         assert_eq!(

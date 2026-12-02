@@ -86,13 +86,14 @@ the environment variable is set on the client node.
 | `resource_types` | `["tasks"]` requests the ordinary sync. `["mapped_tasks"]` alone requests only the rows identified by this response’s `temp_id_mapping`, including on a replay. |
 | `commands` | optional; pure read if empty. |
 | `commands[].uuid` | client-generated, idempotency key, scoped to the authenticated client. Replaying the *same* command (same `type`, `args` and `temp_id`) returns `"ok"` (with its `temp_id_mapping`) without re-applying; the same uuid with a different type, args or temp_id is a per-command error and nothing is applied. A uuid starting with `capture` (any case) is reserved for the capture lane and is a per-command error. |
+| `commands[].observed_deadline` | Optional snapshot precondition for `task_done`. An empty string means no deadline. A new command checks it before completing an occurrence. Replays return their original result, even if the client now observes a later deadline. |
 | `commands[].temp_id` | optional client-side handle; mapped to the real `task_uuid` in the response. |
 
 A malformed cursor, a blank command UUID, conflicting commands with the same UUID, or distinct creates sharing a temp ID cause HTTP 400 before any command in the batch runs. Identical retries with the same UUID are accepted.
 
 ### Response
 
-```json
+```text
 {
   "sync_token": "47",
   "resources": { "tasks": [<Task>, ...] },
@@ -100,11 +101,13 @@ A malformed cursor, a blank command UUID, conflicting commands with the same UUI
     "<command-uuid>": "ok"
     | { "error": "<message>" }
   },
+  "completion_results": { "<done-command-uuid>": { "status": "advanced", "next_deadline": "2031-01-02" } },
   "temp_id_mapping": { "<temp_id>": "<real-task-uuid>" },
   "deleted_task_uuids": ["<task-uuid>", ...]
 }
 ```
 
+- A successful completion can include a `completion_results` entry with `status` equal to `done` or `advanced`. An advance includes the committed `next_deadline`. Earlier servers omit this map. Check the command’s `sync_status` before reading its receipt.
 - `resources.tasks` carries the delta: full task set on full sync,
   changed-since-sync_token on incremental.
 - `deleted_task_uuids` are tombstones: tasks hard-deleted (`task_delete`,

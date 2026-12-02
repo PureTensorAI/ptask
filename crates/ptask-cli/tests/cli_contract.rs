@@ -263,6 +263,33 @@ fn json_flag_is_honoured_by_bulk_review_view_delegate() {
 }
 
 #[test]
+fn remote_recurring_completion_replays_its_original_receipt() {
+    let pt = Pt::new();
+    pt.ok(&["add", "check export every day"]);
+    let srv = pt.serve();
+    let done = |key: &str| {
+        pt.json(&[
+            "--idempotency-key",
+            key,
+            "remote",
+            "done",
+            "PT-1",
+            "--url",
+            &srv.url,
+        ])
+    };
+    let first = done("occurrence-one");
+    assert_eq!(first["action"], "done");
+    assert_eq!(first["status"], "advanced");
+    let second = done("occurrence-two");
+    assert_ne!(second["next_deadline"], first["next_deadline"]);
+    assert_eq!(done("occurrence-one"), first);
+    let current = pt.json(&["remote", "show", "PT-1", "--url", &srv.url]);
+    assert_eq!(current["deadline"], second["next_deadline"]);
+    assert_ne!(current["status"], "done");
+}
+
+#[test]
 fn json_flag_is_honoured_by_remote_verbs() {
     let pt = Pt::new();
     pt.ok(&["add", "--raw", "Blocker task"]); // PT-1
@@ -306,7 +333,9 @@ fn json_flag_is_honoured_by_remote_verbs() {
         "PT-2"
     );
     assert_eq!(remote(&["next"]).as_array().unwrap().len(), 2);
-    assert_eq!(remote(&["done", "PT-2"])["pt_id"], "PT-2");
+    let closed = remote(&["done", "PT-2"]);
+    assert_eq!(closed["pt_id"], "PT-2");
+    assert_eq!(closed["status"], "done");
     let reopened = remote(&["reopen", "PT-2"]);
     assert_eq!(reopened["status"], "pending");
     assert_eq!(reopened["status_v2"], remote(&["show", "PT-2"])["status"]);

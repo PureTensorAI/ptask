@@ -689,10 +689,14 @@ pub fn fts_match_query(text: &str) -> Option<String> {
 
 /// Outcome of `mark_done`: either the task was completed, or it was
 /// recurring and the deadline was advanced in-place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum DoneOutcome {
+    #[serde(rename = "done")]
     Completed,
-    Advanced { next_deadline: String },
+    Advanced {
+        next_deadline: String,
+    },
 }
 
 struct RecurrenceRow {

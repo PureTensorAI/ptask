@@ -131,6 +131,8 @@ pub struct LoggedEvent {
     pub id: i64,
     pub task_uuid: Option<String>,
     pub event_type: String,
+    /// Original committed occurrence for a recurring completion receipt.
+    pub next_deadline: Option<String>,
     /// NULL for events from before actor attribution (V009).
     pub actor: Option<String>,
     /// The keyed command's fingerprint; `None` for events journaled before
@@ -207,7 +209,8 @@ pub fn get_by_uuid(db: &Db, uuid: &str) -> Result<Option<LoggedEvent>> {
         .query_row(
             "SELECT id, task_uuid, event_type, actor,
                     json_extract(payload, '$.cmd.verb'),
-                    json_extract(payload, '$.cmd.args_sha256')
+                    json_extract(payload, '$.cmd.args_sha256'),
+                    CASE WHEN event_type='task.recurrence_advanced' THEN json_extract(payload, '$.next_deadline') END
              FROM pt_event_log WHERE uuid = ?1",
             [uuid],
             |r| {
@@ -217,6 +220,7 @@ pub fn get_by_uuid(db: &Db, uuid: &str) -> Result<Option<LoggedEvent>> {
                     id: r.get(0)?,
                     task_uuid: r.get(1)?,
                     event_type: r.get(2)?,
+                    next_deadline: r.get(6)?,
                     actor: r.get(3)?,
                     command: verb
                         .zip(args_sha256)
