@@ -236,6 +236,22 @@ class OpenAccessTests(unittest.TestCase):
         connection.close()
         return result
 
+    def test_history_and_notes_resolve_pt_and_uuid_to_the_same_task(self):
+        uuid = "aaaa0000-0000-0000-0000-000000000001"
+        with sqlite3.connect(server.DB_PATH) as con:
+            con.execute("ALTER TABLE tasks ADD COLUMN pt_id")
+            con.execute("ALTER TABLE tasks ADD COLUMN status_v2")
+            con.execute("INSERT INTO tasks(id,pt_id,status_v2) VALUES(?, 'PT-1','todo')", (uuid,))
+            con.execute("""INSERT INTO pt_event_log(uuid,task_uuid,event_type,payload,ts)
+                           VALUES('note',?,'task.noted','{"note":"saved"}','2026-01-01')""", (uuid,))
+        for trail in ("notes", "events"):
+            for handle in ("PT-1", uuid, uuid.upper()):
+                status, _, body = self.request("GET", f"/api/tasks/{handle}/{trail}")
+                self.assertEqual(status, 200, body)
+                self.assertEqual([r["payload"]["note"] for r in json.loads(body)["events"]], ["saved"])
+        status, _, _ = self.request("POST", "/api/tasks/aaaaaaaa/done", {})
+        self.assertEqual(status, 400)
+
     def test_semver(self):
         self.assertRegex(server.VERSION, r"^\d+\.\d+\.\d+$")
         self.assertGreater(server.MAX_POST_BYTES, 400)

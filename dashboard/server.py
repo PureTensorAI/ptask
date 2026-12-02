@@ -248,7 +248,7 @@ TASK_COLS = [
     "ai_reasoning", "project",
 ]
 
-_ID_RE = re.compile(r"^(PT-\d+|[0-9a-fA-F-]{8,36})$")
+_ID_RE = re.compile(r"(?:PT-[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\Z")
 _AP_ID_RE = re.compile(r"^AP-[0-9]+$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 APPROVAL_STATUSES = frozenset({
@@ -468,7 +468,7 @@ def q_tasks(status="pending", limit=500, order=None):
     con = connect()
     try:
         # pt_id (PT-N) lives in pt_extensions; it is the handle `pt done` accepts
-        # (the bare task UUID is NOT accepted by the CLI). LEFT JOIN so a missing
+        # and the dashboard displays. LEFT JOIN so a missing
         # extension row still returns the task.
         cols = ",".join("t." + c for c in TASK_COLS)
         order_q = ", ".join("t." + o.strip() for o in order.split(","))
@@ -749,15 +749,14 @@ def _event_dicts(rows):
 def q_task_ref(task_id: str) -> dict | None:
     """PT-N, title and status of one task in any status, by PT-N or uuid.
 
-    `pt rm` resolves a PT-N in any status but reads anything else as a title
-    substring of an open task, so a delete always hands it the PT-N.
+    The permanent-delete confirmation and receipt use the stable PT-N.
     """
     con = connect()
     try:
         r = con.execute(
             "SELECT id, pt_id, title, status_v2 AS status FROM tasks"
             " WHERE pt_id=? OR id=? LIMIT 1",
-            (task_id.upper(), task_id),
+            (task_id.upper(), task_id.lower()),
         ).fetchone()
         return dict(r) if r else None
     finally:
@@ -1622,20 +1621,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(data)
             if path == "/api/stream":
                 return self._stream()
-            m = re.match(r"^/api/tasks/([^/]+)/notes$", path)
+            m = re.fullmatch(r"/api/tasks/([^/]+)/(notes|events)", path)
             if m:
-                task_uuid = m.group(1)
-                if not _ID_RE.match(task_uuid):
+                handle, trail = m.groups()
+                if not _ID_RE.fullmatch(handle):
                     return self._json({"error": "bad id"}, 400)
-                limit = parse_limit(qs.get("limit", ["100"])[0], 100, 200)
-                return self._json({"events": q_task_notes(task_uuid, limit=limit)})
-            m = re.match(r"^/api/tasks/([^/]+)/events$", path)
-            if m:
-                task_uuid = m.group(1)
-                if not _ID_RE.match(task_uuid):
-                    return self._json({"error": "bad id"}, 400)
-                limit = parse_limit(qs.get("limit", ["60"])[0], 60, 200)
-                return self._json({"events": q_task_events(task_uuid, limit=limit)})
+                default = 100 if trail == "notes" else 60
+                limit = parse_limit(qs.get("limit", [str(default)])[0], default, 200)
+                task_uuid = handle.lower()
+                if handle.startswith("PT-"):
+                    task = q_task_ref(handle)
+                    if task is None:
+                        return self._json({"error": f"no task {handle}"}, 404)
+                    task_uuid = task["id"]
+                read = q_task_notes if trail == "notes" else q_task_events
+                return self._json({"events": read(task_uuid, limit=limit)})
             if path == "/version":
                 return self._json({"version": VERSION})
             return self._serve_static(path)

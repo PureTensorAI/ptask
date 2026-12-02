@@ -469,85 +469,14 @@ pub fn list_all(db: &Db) -> Result<Vec<Task>> {
 ///
 /// Returns the matched task, or an error describing zero / multiple matches.
 pub fn resolve(db: &Db, query: &str) -> Result<Task> {
-    let conn = db.get()?;
-    let q = query.trim();
-    // A blank query is the LIKE pattern "%%": it matched every open task,
-    // so `pt done ""` completed the only one.
-    if q.is_empty() {
-        return Err(crate::Error::Other("empty task query".into()));
-    }
-    let upper = q.to_ascii_uppercase();
+    resolve_scoped(db, query, LookupScope::Local)
+}
 
-    // PT-N exact match.
-    let pt_candidate: Option<String> = if upper.starts_with("PT-") {
-        Some(upper.clone())
-    } else if let Ok(n) = q.parse::<i64>() {
-        Some(format!("PT-{}", n))
-    } else {
-        None
-    };
-
-    if let Some(pt_id_str) = pt_candidate {
-        let row = conn.query_row(
-            "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-             FROM tasks t
-             WHERE t.pt_id = ?1",
-            [&pt_id_str],
-            row_to_task,
-        );
-        return match row {
-            Ok(t) => Ok(t),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(crate::Error::PtIdNotFound(
-                crate::text::one_line(&pt_id_str).into_owned(),
-            )),
-            Err(e) => Err(e.into()),
-        };
-    }
-
-    // Title substring search on pending tasks.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable
-         FROM tasks t
-         WHERE t.status_v2 NOT IN ('done','dismissed') AND lower(t.title) LIKE ?1 ESCAPE '\\'
-         ORDER BY {}",
-        SortKey::default().sql()
-    ))?;
-    let pat = format!("%{}%", crate::filter::escape_like(&q.to_ascii_lowercase()));
-    let rows: Vec<Task> = stmt
-        .query_map([&pat], row_to_task)?
-        .collect::<std::result::Result<_, _>>()?;
-
-    match rows.len() {
-        0 => Err(crate::Error::Other(format!(
-            "no pending task matching '{}'",
-            crate::text::one_line(query)
-        ))),
-        1 => Ok(rows.into_iter().next().unwrap()),
-        n => {
-            let titles: Vec<String> = rows
-                .into_iter()
-                .map(|t| {
-                    // One line per match: a newline in a title would
-                    // forge an entry (or a success line) in the error.
-                    format!(
-                        "  - {} {}",
-                        t.pt_id.as_deref().unwrap_or("(no PT-id)"),
-                        crate::text::one_line(&t.title)
-                    )
-                })
-                .collect();
-            Err(crate::Error::Other(format!(
-                "{} pending tasks match '{}':\n{}",
-                n,
-                crate::text::one_line(query),
-                titles.join("\n")
-            )))
-        }
-    }
+#[derive(Clone, Copy)]
+enum LookupScope {
+    Local,
+    Active,
+    All,
 }
 
 /// Resolve a task for server-side remote lookup/search.
@@ -563,6 +492,18 @@ pub fn resolve(db: &Db, query: &str) -> Result<Task> {
 ///
 /// Returns the matched task, or an error describing zero / multiple matches.
 pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Result<Task> {
+    resolve_scoped(
+        db,
+        query,
+        if include_terminal {
+            LookupScope::All
+        } else {
+            LookupScope::Active
+        },
+    )
+}
+
+fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
     let conn = db.get()?;
     let q = query.trim();
     if q.is_empty() {
@@ -630,8 +571,10 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
          FROM tasks t
          WHERE lower(t.title) LIKE ?1 ESCAPE '\\'",
     );
-    if !include_terminal {
-        sql.push_str(" AND t.status NOT IN ('done', 'dismissed')");
+    match scope {
+        LookupScope::Local => sql.push_str(" AND t.status_v2 NOT IN ('done', 'dismissed')"),
+        LookupScope::Active => sql.push_str(" AND t.status NOT IN ('done', 'dismissed')"),
+        LookupScope::All => {}
     }
     sql.push_str(&format!(" ORDER BY {}", SortKey::default().sql()));
 
@@ -643,10 +586,10 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
 
     match rows.len() {
         0 => {
-            let scope = if include_terminal {
-                "task"
-            } else {
-                "active task"
+            let scope = match scope {
+                LookupScope::Local => "pending task",
+                LookupScope::Active => "active task",
+                LookupScope::All => "task",
             };
             Err(crate::Error::Other(format!(
                 "no {} matching '{}'",
@@ -669,8 +612,13 @@ pub fn resolve_for_lookup(db: &Db, query: &str, include_terminal: bool) -> Resul
                 })
                 .collect();
             Err(crate::Error::Other(format!(
-                "{} tasks match '{}':\n{}",
+                "{} {}tasks match '{}':\n{}",
                 n,
+                if matches!(scope, LookupScope::Local) {
+                    "pending "
+                } else {
+                    ""
+                },
                 crate::text::one_line(query),
                 titles.join("\n")
             )))
