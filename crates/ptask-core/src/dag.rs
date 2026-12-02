@@ -9,122 +9,79 @@ use crate::error::Result;
 use crate::storage::Db;
 use crate::tasks::Task;
 
-/// Return active tasks ready to start: every `depends_on` link resolves to
-/// a done task, or the task has no dependency links. Snoozed tasks don't
-/// compete. Order matches `tasks::list_with_filter` — severity first, with the
-/// composite score breaking ties inside a band (see `crate::ordering`).
+/// `scope` is a static predicate chosen by the caller. Readiness and ordering
+/// are shared by the queue, the unblocked list and the atomic claim.
+fn ready_sql(scope: &str) -> String {
+    format!(
+        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2,
+                    t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
+                    t.kind, t.deliverable
+             FROM tasks t WHERE t.status_v2 IN ('triage','backlog','todo','in_progress')
+               AND {scope}
+               AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks d ON d.id=l.to_uuid
+                   WHERE l.from_uuid=t.id AND l.kind='depends_on'
+                     AND d.status_v2 NOT IN ('done','dismissed'))
+             ORDER BY {} LIMIT ?1",
+        crate::ordering::SortKey::default().sql()
+    )
+}
+
 pub fn next_ready(db: &Db, limit: usize) -> Result<Vec<Task>> {
     let conn = db.get()?;
-
-    // Active candidates (snoozed tasks deliberately don't compete) with an
-    // unmet-dependency count from task_links (schema v2 replaced the JSON
-    // depends_on blobs — which were empty for every task in prod anyway).
-    let mut stmt = conn.prepare(&format!(
-        "SELECT t.id, t.pt_id, t.title, t.description, t.priority, t.status_v2 AS status,
-                t.created_at, t.updated_at, t.deadline, t.source_type, t.ai_reasoning,
-                t.kind, t.deliverable,
-                (SELECT COUNT(*) FROM task_links l JOIN tasks d ON d.id = l.to_uuid
-                 WHERE l.from_uuid = t.id AND l.kind = 'depends_on'
-                   AND d.status_v2 NOT IN ('done','dismissed')) AS unmet
-         FROM tasks t
-         WHERE t.status_v2 IN ('triage','backlog','todo','in_progress')
-         ORDER BY {}",
-        crate::ordering::SortKey::default().sql()
-    ))?;
-
-    let mut out: Vec<Task> = Vec::new();
-    let rows = stmt.query_map([], |r| {
-        let unmet: i64 = r.get(13)?;
-        let task = Task {
-            id: r.get(0)?,
-            pt_id: r.get(1)?,
-            title: r.get(2)?,
-            description: r.get(3).unwrap_or_default(),
-            priority: r.get(4)?,
-            status: r.get(5)?,
-            created_at: r.get(6)?,
-            updated_at: r.get(7)?,
-            deadline: r.get(8)?,
-            source_type: r.get(9)?,
-            ai_reasoning: r.get(10).unwrap_or_default(),
-            kind: r.get(11).unwrap_or_else(|_| "ship".to_string()),
-            deliverable: r.get(12).unwrap_or_default(),
-        };
-        Ok((task, unmet))
-    })?;
-
-    for entry in rows {
-        let (task, unmet) = entry?;
-        if unmet == 0 {
-            out.push(task);
-            if out.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    Ok(out)
+    let mut stmt = conn.prepare(&ready_sql("1"))?;
+    let rows = stmt.query_map(
+        [i64::try_from(limit).unwrap_or(i64::MAX)],
+        crate::tasks::row_to_task,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Close-and-continue, part one: the dependents of `closed_uuid` that are
-/// ready now, i.e. open (triage/backlog/todo/in_progress) with no
-/// prerequisite left open. Called after a close, it names the work that
-/// close released, in the ready queue's order.
+/// Dependents of the closed task that currently have no open prerequisites.
 pub fn unblocked_by(db: &Db, closed_uuid: &str) -> Result<Vec<Task>> {
-    let dependents: std::collections::HashSet<String> = {
-        let conn = db.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT from_uuid FROM task_links WHERE to_uuid = ?1 AND kind = 'depends_on'",
-        )?;
-        stmt.query_map([closed_uuid], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<_, _>>()?
-    };
-    if dependents.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(next_ready(db, usize::MAX)?
-        .into_iter()
-        .filter(|t| dependents.contains(&t.id))
-        .collect())
+    let conn = db.get()?;
+    let mut stmt = conn.prepare(&ready_sql(
+        "t.id IN (SELECT from_uuid FROM task_links WHERE to_uuid=?2 AND kind='depends_on')",
+    ))?;
+    let rows = stmt.query_map(
+        rusqlite::params![-1, closed_uuid],
+        crate::tasks::row_to_task,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Close-and-continue, part two: claim the next ready task for `ctx`'s
-/// actor, in `pt next` order, skipping tasks already in progress and any
-/// uuid in `skip` (tasks this same call just closed or advanced — a
-/// recurring task that rolled forward is ready again and must not be
-/// claimed back). The take is [`crate::claims::claim`]: holder, optional
-/// `lease_minutes`, instance token. When another claimer wins a candidate
-/// between the read and the claim, the next one is tried; `None` when
-/// nothing ready is claimable. The returned task is re-read after the
-/// claim so callers see it in progress.
+/// Claim the highest-ranked ready task outside `skip`. Hold the write lock
+/// from selection through the journal commit so a newly opened prerequisite
+/// or a competing claim cannot invalidate the selection.
 pub fn claim_next(
     db: &Db,
     ctx: &crate::event_log::EventCtx,
     skip: &[String],
     lease_minutes: Option<i64>,
 ) -> Result<Option<(Task, crate::claims::Claim)>> {
-    for t in next_ready(db, usize::MAX)? {
-        if skip.iter().any(|id| id == &t.id) {
-            continue;
-        }
-        if !matches!(t.status.as_str(), "triage" | "backlog" | "todo") {
-            continue;
-        }
-        match crate::claims::claim(db, &t.id, lease_minutes, ctx) {
-            Ok(claim) => {
-                let claimed =
-                    crate::tasks::resolve_for_lookup(db, &t.id, true).unwrap_or_else(|_| Task {
-                        status: "in_progress".into(),
-                        ..t
-                    });
-                return Ok(Some((claimed, claim)));
-            }
-            // Lost the race (or it moved on): the next candidate.
-            Err(crate::Error::Other(msg)) if msg.contains("not claimable") => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(None)
+    use rusqlite::OptionalExtension;
+    let skip = serde_json::to_string(skip).map_err(|e| crate::Error::Other(e.to_string()))?;
+    let mut conn = db.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let candidate = tx
+        .query_row(
+            &ready_sql(
+                "t.status_v2 != 'in_progress' AND t.id NOT IN (SELECT value FROM json_each(?2))",
+            ),
+            rusqlite::params![1, skip],
+            crate::tasks::row_to_task,
+        )
+        .optional()?;
+    let Some(mut task) = candidate else {
+        return Ok(None);
+    };
+    let claim = crate::claims::claim_in_tx(&tx, &task.id, lease_minutes, ctx)?;
+    (task.status, task.updated_at) = tx.query_row(
+        "SELECT status_v2, updated_at FROM tasks WHERE id=?1",
+        [&task.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    tx.commit()?;
+    Ok(Some((task, claim)))
 }
 
 #[cfg(test)]

@@ -2572,7 +2572,7 @@ pub fn load_detail(db: &Db, task_uuid: &str) -> Result<TaskDetail> {
     })
 }
 
-fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+pub(crate) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: r.get(0)?,
         pt_id: r.get(1)?,
