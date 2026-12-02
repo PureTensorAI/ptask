@@ -26,6 +26,7 @@ pub struct Chat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
+    pub message_id: i64,
     pub chat: Chat,
     text: Option<String>,
 }
@@ -253,6 +254,7 @@ struct ApiUpdate {
 
 #[derive(Debug, Deserialize)]
 struct ApiMessage {
+    message_id: i64,
     chat: ApiChat,
     text: Option<String>,
 }
@@ -274,6 +276,7 @@ impl From<ApiUpdate> for Update {
 impl From<ApiMessage> for Message {
     fn from(value: ApiMessage) -> Self {
         Self {
+            message_id: value.message_id,
             chat: Chat {
                 id: ChatId(value.chat.id),
             },
