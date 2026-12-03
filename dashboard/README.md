@@ -153,7 +153,7 @@ transaction.
 | POST | `/api/tasks/<id>/delete` | superadmin: shells `pt rm --yes -- PT-N` for a task in any status (`<id>` is the PT-N or uuid; the sidecar looks up the PT-N for the confirmation and receipt). Permanent, tombstoned for delta sync. Needs `X-PTask-Decide-Token` = `PTASK_DASH_DECIDE_TOKEN` (403 `decide_token_required` / `decide_disabled` otherwise); unknown task 404 (v0.26) |
 | POST | `/api/tasks/<id>/edit` `{title?, description?, priority?, deadline?, labels_add?, labels_remove?}` | applies supplied changes atomically. A null deadline clears it. |
 | POST | `/api/tasks` `{title, description?, priority?, deadline?, domain?}` | shells `pt add [--priority=] [--description=] [--deadline=] -- "<title>"` |
-| POST | `/api/voice` (raw audio body) | Whisper STT → Bedrock Claude draft → `{transcript, fields:{title,description,priority,deadline,labels,domain,reason}}` to pre-fill the composer |
+| POST | `/api/voice` (raw audio body) | Whisper STT → gateway Claude draft → `{transcript, fields:{title,description,priority,deadline,labels,domain,reason}}` to pre-fill the composer |
 | POST | `/api/voice/task` (raw audio body) | The same pipeline, then `pt add` — the header capture bar's one-press path. Returns `{ok, pt_id, id, transcript, fields, stt, llm}`. Rejects silence and Whisper artefacts with `ok:false` and creates nothing |
 | GET | `/api/approvals?status=` | `pt --json approval ls --status <s>` (whitelisted statuses; default pending) |
 | POST | `/api/approvals/AP-n/approve\|reject` `{note?}` | shells `pt approve\|reject AP-n --via dashboard [--note=…]`; needs `X-PTask-Decide-Token` = `PTASK_DASH_DECIDE_TOKEN` (403 `decide_token_required` / `decide_disabled` otherwise); a pt refusal is 409 with pt's message, and a flagged payload preview (control, bidi or invisible characters; pt exits 7) is 409 `{"code": "payload_flagged"}` — the cockpit never forces, so inspect with `pt approval payload AP-n \| cat -v` and approve from the CLI with `pt approve AP-n --force` |
@@ -192,10 +192,9 @@ PTASK_DB=/tmp/tasks.dev.db PTASK_DASH_BIND=127.0.0.1:9519 python3 server.py
 | `PTASK_DASH_ALLOWED_HOSTS` | _(unset)_ | extra comma-separated `Host` names to serve besides IP literals, `localhost`, the machine's short hostname and `*.ts.net`; `.suffix` entries match the suffix |
 | `PTASK_DASH_DECIDE_TOKEN` | _(unset)_ | superadmin secret (≥ 16 chars) required to approve/reject and to delete a task from the cockpit; unset disables both here and hides the drawer's Delete (`/api/config` → `superadmin: false`) |
 | `PTASK_STT_URL` | `http://127.0.0.1:9000/transcribe` | voice STT endpoint (local Whisper); accepts `-F audio=@` |
-| `PTASK_VOICE_MODEL` | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Bedrock model for voice→task extraction |
-| `PTASK_VOICE_REGION` | `$AWS_DEFAULT_REGION` or `us-east-1` | Bedrock region (keyless, IAM via `~/.aws`) |
-| `PTASK_AWS_BIN` | `/usr/local/bin/aws` | aws CLI path for Bedrock invoke |
-| `PTASK_VOICE_FALLBACK_URL` | `http://127.0.0.1:8600/v1/chat/completions` | local vLLM fallback if Bedrock errors |
+| `PTASK_VOICE_MODEL` | `us.anthropic.claude-haiku-5-5` | model id sent to the gateway's Converse endpoint for voice→task extraction |
+| `PTASK_VOICE_GATEWAY_URL` | `$AWS_ENDPOINT_URL_BEDROCK_RUNTIME` or `http://127.0.0.1:8794` | model-gateway (Bedrock-Converse look-alike, prepaid Anthropic credit); must be a loopback, LAN or tailnet IP. AWS Bedrock was retired 2026-12-03, `PTASK_VOICE_REGION` and `PTASK_AWS_BIN` are gone |
+| `PTASK_VOICE_FALLBACK_URL` | `http://127.0.0.1:8600/v1/chat/completions` | local vLLM fallback if the gateway errors |
 | `PTASK_VOICE_FALLBACK_MODEL` | `nemotron-lightning` | fallback model id |
 
 ## Browser verification
@@ -465,10 +464,10 @@ The canonical `pt serve` and `tasks.db` are never modified — nothing to revert
   Priority Lanes now expose at least a 24px hit target with visible focus rings.
 - **v0.6.0** — **🎤 speak-to-fill voice capture** in the composer. A mic button
   records (MediaRecorder) and POSTs the clip to `POST /api/voice`, which runs the
-  fleet's local Whisper (`large-v3-turbo`, STT) then **AWS Bedrock Claude Haiku 4.5**
+  fleet's local Whisper (`large-v3-turbo`, STT) then **Claude Haiku via the model-gateway** (was AWS Bedrock until 2026-12-03)
   to draft a clean title, description, severity (P1–P5) and deadline from the spoken
-  note — the operator just reviews and hits Create. Bedrock is keyless (IAM via
-  `~/.aws`); local vLLM is the fallback. Mic needs a secure context, so the UI
+  note — the operator just reviews and hits Create. The gateway call is unauthenticated
+  HTTP on a private address (no AWS credentials); local vLLM is the fallback. Mic needs a secure context, so the UI
   guides http-IP users to the HTTPS host. STT/LLM endpoints are env-overridable.
 - **v0.5.0** — full **task composer** replaces the one-line quick-add: the header
   control now opens a modal with title, description, a five-pill severity selector

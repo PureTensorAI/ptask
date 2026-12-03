@@ -1911,7 +1911,7 @@ async function sendVoice(blob){
     if(f.domain) pickDom(f.domain);
     $('#c-deadline').value=f.deadline||'';
     voiceMsg('heard: “'+(j.transcript||'')+'”','heard');
-    toast('✓ filled from voice'+(j.llm&&j.llm!=='bedrock'?' · '+j.llm:''));
+    toast('✓ filled from voice'+(j.llm&&j.llm!=='gateway'?' · '+j.llm:''));
   }catch(e){ setVoiceState('idle'); voiceMsg('✗ '+e.message,'warn'); }
 }
 $('#v-btn').onclick=()=>{

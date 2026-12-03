@@ -40,7 +40,7 @@ Endpoints
                                 -> `pt approval revoke AP-n --via dashboard --note=
                                    [--superseded-by=]`: takes back an approved,
                                    unconsumed approval (needs X-PTask-Decide-Token)
-  POST /api/voice  (raw audio body) -> Whisper STT + Bedrock Claude draft
+  POST /api/voice  (raw audio body) -> Whisper STT + gateway Claude draft
                                 -> {transcript, fields:{title,description,priority,
                                    deadline,labels,domain,reason}} for the
                                    composer to pre-fill
@@ -93,6 +93,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from contextlib import closing
 from datetime import date, datetime, timezone
@@ -153,7 +154,7 @@ WWW_DIR = Path(os.environ.get("PTASK_DASH_WWW", str(Path(__file__).resolve().par
 # the dashboard exposes the same task data. Production sets PTASK_DASH_BIND.
 BIND = os.environ.get("PTASK_DASH_BIND", "127.0.0.1:9510")
 
-VERSION = "0.27.0"
+VERSION = "0.28.0"
 
 
 def _allowed_host_entry(entry: str) -> str:
@@ -220,8 +221,9 @@ MAX_AUDIO_BYTES = 12 * 1024 * 1024  # voice clips (webm/opus) — separate, larg
 
 # Voice capture → task: speech-to-text + an LLM that drafts the task fields.
 # STT defaults to the fleet's local Whisper (instant, no upload); the field
-# extraction runs on cloud AWS Bedrock Claude (keyless via ~/.aws), with the
-# local vLLM as a fallback. Every endpoint/model is env-overridable so either
+# extraction runs on Claude through the fleet's model-gateway (a Bedrock-Converse
+# look-alike serving prepaid Anthropic credit; AWS Bedrock was retired 2026-12-03),
+# with the local vLLM as a fallback. Every endpoint/model is env-overridable so either
 # stage can be repointed at any provider without code changes.
 #
 # v0.15.0: the fallback used to point at 127.0.0.1:8772 / mistral-medium-3.5,
@@ -229,10 +231,14 @@ MAX_AUDIO_BYTES = 12 * 1024 * 1024  # voice clips (webm/opus) — separate, larg
 # llm="none" and a raw-transcript title instead of failing over. It now points
 # at the same-host sovereign seat, which needs reasoning_effort="none" or the
 # nemotron_v3 reasoning parser returns content: null (~/AGENTS.md § Seat triage).
-AWS_BIN = os.environ.get("PTASK_AWS_BIN", "/usr/local/bin/aws")
 STT_URL = os.environ.get("PTASK_STT_URL", "http://127.0.0.1:9000/transcribe")
 VOICE_MODEL = os.environ.get("PTASK_VOICE_MODEL", "us.anthropic.claude-haiku-5-5")
-VOICE_REGION = os.environ.get("PTASK_VOICE_REGION", os.environ.get("AWS_DEFAULT_REGION", "us-east-1"))
+# model-gateway Converse endpoint. Same tensor-core host by default (loopback is on the
+# gateway's source allow-list); PTASK_VOICE_GATEWAY_URL or the standard
+# AWS_ENDPOINT_URL_BEDROCK_RUNTIME override it. Only a private/tailnet IP is accepted.
+VOICE_GATEWAY_URL = (os.environ.get("PTASK_VOICE_GATEWAY_URL")
+                     or os.environ.get("AWS_ENDPOINT_URL_BEDROCK_RUNTIME")
+                     or "http://127.0.0.1:8794").strip().rstrip("/")
 VOICE_FALLBACK_URL = os.environ.get("PTASK_VOICE_FALLBACK_URL", "http://127.0.0.1:8600/v1/chat/completions")
 VOICE_FALLBACK_MODEL = os.environ.get("PTASK_VOICE_FALLBACK_MODEL", "nemotron-lightning")
 VOICE_FALLBACK_EFFORT = os.environ.get("PTASK_VOICE_FALLBACK_EFFORT", "none")
@@ -1190,41 +1196,39 @@ def _accepts_sampling(model_id: str) -> bool:
     return not _NO_SAMPLING_RE.search(model_id or "")
 
 
-def _bedrock_extract(transcript: str, today: str) -> dict:
-    """Cloud field extraction via AWS Bedrock Claude (keyless, IAM via ~/.aws)."""
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale
+
+
+def _gateway_url(url: str) -> str:
+    """The gateway endpoint, only if it is a loopback, LAN or tailnet IP address."""
+    parts = urlparse(url)
+    try:
+        addr = ipaddress.ip_address(parts.hostname or "")
+    except ValueError:
+        raise RuntimeError("voice gateway URL must be an IP address") from None
+    if parts.scheme not in ("http", "https") or not (addr.is_loopback or addr.is_private or addr in _CGNAT):
+        raise RuntimeError("voice gateway URL must be a loopback, LAN or tailnet address")
+    return url
+
+
+def _gateway_extract(transcript: str, today: str) -> dict:
+    """Field extraction via the model-gateway: Bedrock Converse over plain HTTP, no AWS."""
     req = {
-        "anthropic_version": "bedrock-2023-05-31",
-        "max_tokens": 600,
-        "system": voice_system_prompt(today),
-        "messages": [{"role": "user", "content": transcript}],
+        "system": [{"text": voice_system_prompt(today)}],
+        "messages": [{"role": "user", "content": [{"text": transcript}]}],
+        "inferenceConfig": {"maxTokens": 600},
     }
     if _accepts_sampling(VOICE_MODEL):
-        req["temperature"] = 0
-    body = json.dumps(req)
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as bf:
-        bf.write(body)
-        bpath = bf.name
-    opath = bpath + ".out"
-    try:
-        r = subprocess.run(
-            [AWS_BIN, "bedrock-runtime", "invoke-model", "--region", VOICE_REGION,
-             "--model-id", VOICE_MODEL, "--body", "fileb://" + bpath,
-             "--cli-binary-format", "raw-in-base64-out", opath],
-            capture_output=True, text=True, timeout=40)
-        if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout).strip()[:200] or "bedrock invoke failed")
-        with open(opath) as f:
-            payload = json.load(f)
-        # Claude 5.x may lead with a thinking block; read the text block by type.
-        text = "".join(b.get("text", "") for b in payload.get("content", [])
-                       if isinstance(b, dict) and b.get("type") == "text")
-        return _extract_json(text)
-    finally:
-        for p in (bpath, opath):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
+        req["inferenceConfig"]["temperature"] = 0
+    url = _gateway_url(VOICE_GATEWAY_URL) + "/model/" + urllib.parse.quote(VOICE_MODEL, safe="") + "/converse"
+    http = urllib.request.Request(url, data=json.dumps(req).encode(),
+                                  headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(http, timeout=40) as resp:
+        payload = json.load(resp)
+    # Claude 5.x may lead with a thinking block; Converse text blocks carry a "text" key.
+    blocks = ((payload.get("output") or {}).get("message") or {}).get("content") or []
+    text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and "text" in b)
+    return _extract_json(text)
 
 
 def _vllm_extract(transcript: str, today: str) -> dict:
@@ -1248,11 +1252,11 @@ def _vllm_extract(transcript: str, today: str) -> dict:
 
 
 def voice_extract(transcript: str) -> tuple[dict, str]:
-    """Transcript -> normalized task fields. Cloud Bedrock first, local vLLM fallback."""
+    """Transcript -> normalized task fields. Gateway Claude first, local vLLM fallback."""
     today = datetime.now(timezone.utc).date().isoformat()
-    raw, provider = {}, "bedrock"
+    raw, provider = {}, "gateway"
     try:
-        raw = _bedrock_extract(transcript, today)
+        raw = _gateway_extract(transcript, today)
     except Exception:  # noqa: BLE001 — fall through to local model
         raw = {}
     if not raw:

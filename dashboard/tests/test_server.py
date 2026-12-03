@@ -1,4 +1,5 @@
 import http.client
+import http.server
 import io
 import json
 import os
@@ -1485,38 +1486,85 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class VoiceBedrockHaiku55Tests(unittest.TestCase):
-    """Haiku 5.5 rejects temperature (400) and may lead with a thinking block."""
+class VoiceGatewayTests(unittest.TestCase):
+    """Voice extraction goes to the model-gateway (Bedrock Converse over HTTP), not to AWS.
 
-    def _run(self, model, content):
+    A loopback fake gateway stands in for it. Haiku 5.5 rejects temperature (400) and may lead
+    with a thinking block, and no subprocess (the old `aws bedrock-runtime invoke-model`) runs.
+    """
+
+    def _gateway(self, blocks, status=200):
         seen = {}
 
-        def fake_run(cmd, **_kw):
-            body_path = cmd[cmd.index("--body") + 1][len("fileb://"):]
-            with open(body_path) as f:
-                seen["body"] = json.load(f)
-            with open(cmd[-1], "w") as f:
-                json.dump({"content": content}, f)
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen["path"] = self.path
+                seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                payload = json.dumps({"output": {"message": {"role": "assistant", "content": blocks}},
+                                      "stopReason": "end_turn"}).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
 
+            def log_message(self, *_a):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        return "http://127.0.0.1:%d" % httpd.server_port, seen
+
+    def _run(self, model, blocks):
+        url, seen = self._gateway(blocks)
         with mock.patch.object(server, "VOICE_MODEL", model), \
-                mock.patch.object(server.subprocess, "run", fake_run):
-            out = server._bedrock_extract("buy milk", "2026-10-07")
-        return seen["body"], out
+                mock.patch.object(server, "VOICE_GATEWAY_URL", url), \
+                mock.patch.object(server.subprocess, "run", side_effect=AssertionError("no subprocess")):
+            out = server._gateway_extract("buy milk", "2026-10-07")
+        return seen, out
 
     def test_default_voice_model_is_haiku55(self):
         if not os.environ.get("PTASK_VOICE_MODEL"):
             self.assertEqual(server.VOICE_MODEL, "us.anthropic.claude-haiku-5-5")
 
-    def test_haiku55_gets_no_temperature_and_text_is_read_by_type(self):
-        body, out = self._run("us.anthropic.claude-haiku-5-5", [
-            {"type": "thinking", "thinking": ""},
-            {"type": "text", "text": '{"title": "Buy milk"}'},
+    def test_default_gateway_is_loopback_and_no_aws_knobs_remain(self):
+        if not (os.environ.get("PTASK_VOICE_GATEWAY_URL") or os.environ.get("AWS_ENDPOINT_URL_BEDROCK_RUNTIME")):
+            self.assertEqual(server.VOICE_GATEWAY_URL, "http://127.0.0.1:8794")
+        self.assertFalse(hasattr(server, "AWS_BIN"))
+        self.assertFalse(hasattr(server, "_bedrock_extract"))
+
+    def test_haiku55_gets_no_temperature_and_text_is_read_by_block(self):
+        seen, out = self._run("us.anthropic.claude-haiku-5-5", [
+            {"reasoningContent": {"reasoningText": {"text": ""}}},
+            {"text": '{"title": "Buy milk"}'},
         ])
-        self.assertNotIn("temperature", body)
+        self.assertEqual(seen["path"], "/model/us.anthropic.claude-haiku-5-5/converse")
+        self.assertNotIn("temperature", seen["body"]["inferenceConfig"])
+        self.assertEqual(seen["body"]["inferenceConfig"]["maxTokens"], 600)
+        self.assertEqual(seen["body"]["messages"][0]["content"], [{"text": "buy milk"}])
         self.assertEqual(out.get("title"), "Buy milk")
 
     def test_legacy_model_keeps_temperature(self):
-        body, _ = self._run("us.anthropic.claude-haiku-4-5-20251001-v1:0",
-                            [{"type": "text", "text": '{"title": "x"}'}])
-        self.assertEqual(body["temperature"], 0)
+        seen, _ = self._run("us.anthropic.claude-haiku-4-5-20251001-v1:0", [{"text": '{"title": "x"}'}])
+        self.assertEqual(seen["body"]["inferenceConfig"]["temperature"], 0)
+
+    def test_voice_extract_labels_the_provider_gateway(self):
+        url, _seen = self._gateway([{"text": '{"title": "Buy milk", "priority": 2}'}])
+        with mock.patch.object(server, "VOICE_GATEWAY_URL", url):
+            fields, provider = server.voice_extract("buy milk please today")
+        self.assertEqual(provider, "gateway")
+        self.assertEqual(fields["title"], "Buy milk")
+
+    def test_gateway_failure_falls_back_to_local_vllm(self):
+        with mock.patch.object(server, "VOICE_GATEWAY_URL", "http://127.0.0.1:1"), \
+                mock.patch.object(server, "_vllm_extract", return_value={"title": "From vllm"}):
+            fields, provider = server.voice_extract("buy milk please today")
+        self.assertEqual((provider, fields["title"]), ("vllm", "From vllm"))
+
+    def test_public_gateway_url_is_refused(self):
+        for url in ("https://bedrock-runtime.us-east-1.amazonaws.com", "http://3.95.207.58:8794"):
+            with mock.patch.object(server, "VOICE_GATEWAY_URL", url):
+                with self.assertRaises(RuntimeError):
+                    server._gateway_extract("buy milk", "2026-10-07")
+        for ok in ("http://100.121.42.54:8794", "http://192.168.4.183:8794", "http://127.0.0.1:8794"):
+            self.assertEqual(server._gateway_url(ok), ok)
