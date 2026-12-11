@@ -943,7 +943,7 @@ mod tests {
                 continue;
             }
             assert!(
-                !(c.is_control() && c != '\n') && !ptask_core::text::is_hazard(c),
+                !(ptask_core::text::is_hazard(c) || c.is_control() && c != '\n'),
                 "{label}: {c:?} in {s:?}"
             );
             rest = &rest[c.len_utf8()..];

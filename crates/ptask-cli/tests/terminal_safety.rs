@@ -75,7 +75,7 @@ fn assert_terminal_safe(label: &str, text: &str, colour: bool) {
             }
         }
         assert!(
-            !(c.is_control() && c != '\n') && !is_bidi_or_invisible(c),
+            !(is_bidi_or_invisible(c) || c.is_control() && c != '\n'),
             "{label}: control character {c:?} reached the terminal in:\n{text}"
         );
         rest = &rest[c.len_utf8()..];
