@@ -67,6 +67,9 @@ for (let i = 1; i < api.length; i++) {
 }
 
 // Lanes must hold only their own band — the grouping the operator reads down.
+await page.click('#nav [data-v="lanes"]');
+await page.waitForSelector('.lane-body .tcard');
+if (await page.locator('.lane-body .tcard').count() !== api.length) fail('Priority board is missing tasks');
 const laneMismatch = await page.$$eval('.lane-body', (bodies) => {
   for (const b of bodies) {
     const lane = Number(b.dataset.p);

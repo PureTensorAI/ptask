@@ -4,8 +4,8 @@
   "description": "PureTensor sovereign task triage",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0a0a0f",
-  "theme_color": "#0a0a0f",
+  "background_color": "#0e1015",
+  "theme_color": "#0e1015",
   "icons": [
     {
       "src": "/icon-192.png",
@@ -20,7 +20,7 @@
       "purpose": "any maskable"
     },
     {
-      "src": "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTAwIDEwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9InB0ZyIgeDE9IjAlIiB5MT0iMCUiIHgyPSIxMDAlIiB5Mj0iMTAwJSI+PHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzAwRDRBQSIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iIzAwODBGRiIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSI5NiIgaGVpZ2h0PSI5NiIgcng9IjIyIiBmaWxsPSIjMGQxNjIyIiBzdHJva2U9IiMxZDJjM2QiIHN0cm9rZS13aWR0aD0iMiIvPjxwYXRoIGQ9Ik0yMCAyNCBIODAgTDU3IDU0IFY3OCBMNDMgNzAgVjU0IFoiIGZpbGw9Im5vbmUiIHN0cm9rZT0idXJsKCNwdGcpIiBzdHJva2Utd2lkdGg9IjUuNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg==",
+      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCI+PHJlY3Qgcng9IjEwIiB3aWR0aD0iNDgiIGhlaWdodD0iNDgiIGZpbGw9IiMxMjE1MWMiLz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSg4IDcpIj48cGF0aCBmaWxsPSIjNzNjZWZmIiBkPSJtMTYgMiAxNSA4LTE1IDhMMSAxMHoiLz4KICAgICAgICA8cGF0aCBmaWxsPSIjNDE5OWZmIiBkPSJtMSAxNCAxNSA4IDE1LTh2NWwtMTUgOC0xNS04eiIvPgogICAgICAgIDxwYXRoIGZpbGw9IiMyMjY2ZmYiIGQ9Im0xMCAyNS44IDYgMy4yIDYtMy4ydjNMMTYgMzJsLTYtMy4yeiIvPjwvZz48L3N2Zz4=",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"

@@ -1,8 +1,8 @@
 # PTASK Triage Cockpit
 
-A visually compelling, on-brand, live **triage cockpit** for PureTensor Task
-Intelligence (`pt`). Surfaces pending tasks and critical issues ranked by the
-server's composite `priority_score`, with four runtime-switchable themes.
+The pTASK dashboard opens on the 12 highest-priority pending tasks. Within each
+priority, higher composite scores come first. The app has one dark appearance
+on desktop, mobile and the home screen.
 
 **Live:** https://ptask.tail07f9ef.ts.net (tailnet-gated; no login; approval decisions and permanent deletes need the decide token)
 
@@ -16,18 +16,29 @@ all writes to the `pt` binary**, so the canonical mutation path is never bypasse
 No pip dependencies (stdlib only). No build step on the frontend (single
 self-contained `index.html`, vanilla JS + CSS custom properties).
 
-## Themes (switch top-right, persisted in localStorage)
+## Workspace
 
-| Theme | Look |
-|-------|------|
-| **Mission Control** | Dark telemetry ops board, teal→blue glow, dense (default) |
-| **Crystal / Glass** | Glassmorphism, frosted panels, gradient, crystal-cube motif |
-| **LCARS** | Star-Trek ops console, blocky amber/orange/lavender (rail collapses <700px) |
-| **Executive** | Light, minimal, whitespace |
+- **Overview** shows the queue, upcoming deadlines and daily completion counts.
+  The chart covers all domains and uses the server's UTC throughput series
+  (done tasks grouped by last update). Choose 7, 14 or 21 days. The separate
+  added/done control below it shows rolling activity and a contributor breakdown.
+- **All tasks** lists the loaded pending tasks. The summary buttons filter by
+  P5, P4, overdue or due today through seven days ahead. Search with `/` across
+  IDs, titles, descriptions, labels and project names in the active scope.
+  Sort by priority, deadline or creation time. Select the title to read notes,
+  evidence, acceptance criteria and history. The row menu offers edit, snooze
+  and dismiss. Select the circle to complete a task with optional evidence.
+- **Priority board** groups tasks into five score-ranked lanes.
+- **Approvals** separates pending requests from unused grants. The sidebar
+  count and the phone menu indicator flag requests awaiting a decision.
+- **Activity** opens on the latest recorded closures (UTC). Editing a closed
+  task leaves it in place. Added shows tasks ordered by creation time.
+- **Review** lists the 12 oldest pending tasks. **Insights** shows the deadline
+  timeline and task counts by age and priority.
 
 ## Domain split (v0.19 / pt 3.26)
 
-The header domain switch is configured with `PTASK_DASH_DOMAINS` as
+The sidebar domain switch is configured with `PTASK_DASH_DOMAINS` as
 comma-separated `key[:Label[:ABBR]]` entries. The first configured domain is
 the default unless `PTASK_DASH_DEFAULT_DOMAIN` selects another key. Every card
 wears a clickable domain chip that advances through the configured list by
@@ -39,29 +50,20 @@ With `PTASK_DASH_DOMAINS` unset or blank, the cockpit retains its legacy
 `domain:eng`/`domain:mgmt` label > project map > label map > title keywords >
 ENG. Switching remains a pure client-side re-render across every panel.
 
-## Design tokens (v2.6.8 design pass — see DESIGN_BASELINE.md)
+## Layout and keyboard use
 
-Rules the 2026-07-06 audit added after measuring 276 contrast failures across
-the four themes (worst: Exec board — `P3 HIGH` lane label at 1.27:1, heatmap
-counts at 1.3:1; Mission statusbar/ages at 2.6-2.9:1):
+The sidebar collapses to icons on desktop and opens over the workspace at
+1000px and below. At 640px and below the priority board displays one lane
+at a time, the drawer opens as a bottom sheet and the composer starts above
+the keyboard. The home-screen app respects iOS safe areas. Resuming it
+refreshes the board and reopens a disconnected event stream.
 
-- **`--ink`** — the only text color allowed on saturated fills (priority
-  badges/chips, severity pills, gradient buttons). Dark ink passes ≥4.5:1 on
-  every fill and both `--grad` endpoints; white never did on P1/P2/P5/teal.
-- **`--p5t…--p1t`, `--accent-t`, `--hdr-muted`, `--live`** — *text variants*:
-  same hue as the fill tokens but readable as text on the theme's surfaces.
-  Dark themes alias them to the fills; Exec overrides with darkened versions.
-  Any new "priority-colored text" must use `--pNt`, never `--pN`.
-- **`--heat-base`** — per-theme opaque base the heatmap cells blend against so
-  cell ink can be luminance-picked (`renderHeat`), re-rendered on theme switch.
-- **`--dim`** must stay ≥4.5:1 on `--bg2`/`--panel2`; it is real content
-  (ages, status, hints), not decoration.
-- Radii scale is 3-step: 14 (panels) / 10 (cards, inputs) / 6 (chips, badges,
-  small buttons). Type floor is 10px. Control icons are the inline SVG sprite
-  (`#i-check` etc.), never emoji; toast text may keep emoji.
-- Themes are costumes over the same bones: a skin may never cost correctness
-  (contrast, overflow, touch targets) at any width — LCARS drops its rail and
-  elbow padding below 700px for exactly this reason (320px reflow).
+Dictate creates a task and shows a receipt with Undo. The plus button or
+`n` opens a composer for reviewing fields before submission. Press `?` for
+the shortcut list. Use `j` / `k` to select a visible task, `o` for details,
+`e` to edit, and `r` for review. Keyboard actions operate on the selected
+task in the current view. A refresh preserves selection by UUID. Removing
+the selected task clears selection.
 
 ## Interaction model (v2.7.x)
 
@@ -77,56 +79,8 @@ counts at 1.3:1; Mission statusbar/ages at 2.6-2.9:1):
 - **Modal drawer.** The detail drawer is a real `aria-modal` dialog — scrim
   dims + blocks the board, click-scrim / Escape / close-button all dismiss,
   Tab is trapped inside. Timeline points open it too (`data-act=drawer`).
-- **Phone header** (<640px): the five count chips collapse to one compact
-  summary line (`#chips-c`); only one of `#chips`/`#chips-c` is displayed so
-  screen readers read the counts once. The capture bar keeps its own full-width
-  row — the dictation control is never the thing that gets shrunk.
-- **The capture result card is a `<div>`, not a `<section>`.** The phone shell
-  hides every `main > section` but the active pane; the receipt for a task you
-  just dictated has to survive that whichever tab you are on.
-
-## Layout
-
-- **Recent Activity** — defaults to **Closed**, ordered newest closure first
-  from recorded open-to-closed journal transitions. Each row shows its actual
-  close time and Done/Dismissed status; notes and edits do not move it. Reopened
-  tasks leave the list, and closing again records a new time. Legacy records
-  without a trustworthy close timestamp show “time unknown” at the end.
-  **Added** retains the creation-ordered view. Both tabs are available in the
-  phone's Recent pane. `GET /api/closed?limit=100` is read-only (maximum 500).
-- **Header** — crystal-cube mark, live UTC clock, count chips (crit / urgent /
-  overdue / due≤7d / open), then the full-width **capture bar**: press to
-  dictate, and the task is transcribed, classified ENG/MGMT and created in one
-  round trip, with a result card carrying the PT-id and an Undo. Beside it the
-  small **⌨ +** button (or the `n` key) opens the **task composer** (title +
-  description + severity + domain + optional deadline, with its own
-  **🎤 speak-to-fill** for the review path). Domain switch + theme switcher
-  sit on the row below.
-- **Critical Now** — top tasks by composite `priority_score` (raw P-level as a
-  badge), pulse/glow animation on newly-arrived criticals
-- **Priority Lanes** — P5→P1 columns, score-ranked within each, inline done button
-- **Deadline Timeline** — dated pending tasks on a horizontal NOW-anchored axis
-- **Neglect Heatmap** — pending tasks by priority × age bucket (the real
-  "what's been sitting" signal)
-
-### Phone / home-screen app (v0.13, ≤640px)
-
-Designed for Safari "Add to Home Screen" on an iPhone 17 Pro Max (440×956 CSS
-px, safe areas 59 top / 34 bottom): `viewport-fit=cover` + `black-translucent`
-status bar, safe-area padding on the header, tab bar, drawer and composer, a
-180px `apple-touch-icon.png` and PNG manifest icons. The tailnet is the only
-access gate; the sidecar does not challenge the browser.
-
-- Two-row header: brand · crit/urg/overdue counts · **+** ; full-width
-  ALL/ENG/MGMT switch. The theme switch moves into the **More** pane.
-- **One pane at a time** behind a fixed bottom tab bar — Critical (with a P5
-  badge) · Lanes · Recent · Review · More (timeline + heatmap + appearance).
-  The pane and lane choice persist in localStorage.
-- **Lanes** show one priority at a time via a sticky P5…P1 picker; the page
-  scrolls, nothing scrolls inside anything else. Recent loses its 340px box.
-- Detail drawer → bottom sheet; composer → top-anchored sheet with 16px inputs
-  (no iOS focus-zoom); hover lifts are disabled where hover doesn't exist.
-- Resuming from the background refreshes and re-opens the SSE stream.
+- **Capture receipts** sit outside individual sections so that changing views
+  preserves the latest dictation result.
 
 ## API (sidecar)
 
@@ -199,17 +153,20 @@ PTASK_DB=/tmp/tasks.dev.db PTASK_DASH_BIND=127.0.0.1:9519 python3 server.py
 
 ## Browser verification
 
-Two by-hand end-to-end checks (not in CI — each needs a browser download).
-Both boot their own sidecar on a spare loopback port, so neither touches the
-live dashboard.
+The browser tests use Playwright. The shell scripts start their own sidecars
+on loopback ports. Run one of them to link the Playwright dependencies before
+running the workspace test, which intercepts requests with fixtures.
 
 ```bash
 dashboard/tests/e2e/severity-order.sh # the board renders severity-ordered
 dashboard/tests/e2e/domains.sh        # configured-domain tenant switch
+dashboard/tests/e2e/notes.sh          # completion evidence and drawer notes
+dashboard/tests/e2e/flux.sh           # rolling counts and actor breakdown
+node dashboard/tests/e2e/workspace-e2e.mjs # views, filters and keyboard selection
 ```
 
 `severity-order.sh` serves a copy of the task DB and asserts, in a real
-Chromium, that the Critical panel never shows a lower severity above a higher
+Chromium, that the priority queue never shows a lower severity above a higher
 one, that `/api/tasks` returns severity-first by default, and that each
 priority lane holds only its own band. Run it after touching `TASK_ORDERS`,
 `q_tasks`, or the board's render path.
@@ -275,7 +232,7 @@ The canonical `pt serve` and `tasks.db` are never modified — nothing to revert
 
 ## Notes on data honesty
 
-- Ranking uses composite `priority_score`, not raw P-level (P5 is inflated: 48 tasks).
+- The default order is P5 through P1, with `priority_score` as a tiebreaker.
 - Neglect is derived from **task age** (`created_at`); the DB's `score_neglect`
   column is currently unpopulated.
 - The heatmap groups by **priority × age bucket** because `cluster_keywords` are
@@ -283,6 +240,8 @@ The canonical `pt serve` and `tasks.db` are never modified — nothing to revert
 - Dependency DAG is deferred to v2 (`depends_on` is empty across all tasks).
 
 ## Version
+
+- **v0.29.0** (pt 3.57.0) — Single dark workspace with task search, queue filters, sorting, activity chart and a dedicated approvals view.
 
 - **v0.26.2** (pt 3.51.5) — The brand is now **pTASK**, styled like pCIRCUIT
   and pNOC: a white lowercase "p", then the name in capitals in the shared
