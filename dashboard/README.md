@@ -241,6 +241,7 @@ The canonical `pt serve` and `tasks.db` are never modified — nothing to revert
 
 ## Version
 
+- **v0.30.0** (pt 3.58.0) — Phone tabs for Overview, Tasks, New task, Board and More. Switch domains above the list. More opens Approvals, Activity, Review and Insights.
 - **v0.29.0** (pt 3.57.0) — Single dark workspace with task search, queue filters, sorting, activity chart and a dedicated approvals view.
 
 - **v0.26.2** (pt 3.51.5) — The brand is now **pTASK**, styled like pCIRCUIT

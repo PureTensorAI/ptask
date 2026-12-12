@@ -47,7 +47,11 @@ try {
     await page.goto('https://ptask.test/');
     const ids=()=>page.locator('#crit .ccard').evaluateAll(cards=>cards.map(c=>c.dataset.id));
     const nav=async view=>{
-      if(width<1000) await page.click('#menu');
+      if(width<=640){
+        const tab=page.locator('#tabbar [data-v="'+view+'"]');
+        if(await tab.count()) return tab.click();
+        await page.click('#tab-more');
+      }else if(width<=1000) await page.click('#menu');
       await page.click('#nav [data-v="'+view+'"]');
     };
     await page.waitForSelector('#crit .ccard');
@@ -86,6 +90,17 @@ try {
     await refresh();
     await page.keyboard.press('d');
     assert.equal(await page.locator('#crit .sel').count(),0);
+    if(width<=640){
+      await nav('tasks');
+      assert.equal(await page.getAttribute('#tabbar [aria-current=page]','data-v'),'tasks');
+      await page.click('#tabbar #cap-type');
+      await page.click('#c-cancel');
+      await page.click('#domains [data-d=eng]');
+      await page.click('#domains [data-d=all]');
+      await page.click('#tab-more');
+      await page.click('#collapse');
+      assert.equal(await page.isVisible('#sidebar'),false);
+    }
     await nav('lanes');
     if(width<1000) await page.click('.lane-tabs [data-p="2"]');
     await page.keyboard.press('j');
