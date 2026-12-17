@@ -169,10 +169,10 @@ fn render_peek(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
         }
         // depends_on = this task's prerequisites (it is blocked BY them);
         // blocks_tasks = tasks waiting on this one. The labels were swapped.
-        if !detail.depends_on.is_empty() {
+        if app.peek_open_blockers > 0 {
             lines.push(Line::from(vec![
                 Span::styled("blocked  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("by {} prerequisite(s)", detail.depends_on.len())),
+                Span::raw(format!("by {} prerequisite(s)", app.peek_open_blockers)),
             ]));
         }
         if !detail.blocks_tasks.is_empty() {

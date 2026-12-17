@@ -2377,7 +2377,7 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
 }
 
 fn cmd_reopen(db: &Db, a: ReopenArgs) -> Result<()> {
-    let task = tasks::resolve(db, &a.query).map_err(anyhow::Error::msg)?;
+    let task = tasks::resolve_for_lookup(db, &a.query, true).map_err(anyhow::Error::msg)?;
     tasks::reopen(db, &task.id, &cli_ctx())?;
     // Reopening returns the task to the active set; rescore so it re-enters
     // ordering immediately rather than at the next scoring run.
