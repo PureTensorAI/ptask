@@ -832,6 +832,10 @@ pub fn mark_done_noted(
         let explicit_time = recurrence_time_of_day(&original, &completion_now)
             .ok()
             .flatten();
+        let date_only = matches!(
+            current_deadline.as_deref().map(parse_when),
+            Some(Ok(When::Date(_)))
+        );
         // Where the next occurrence counts from:
         //   Fixed      → from the current deadline, or the operator-set anchor
         //                for a plain monthly rule (preserves cadence)
@@ -843,13 +847,19 @@ pub fn mark_done_noted(
                     None => completion_now.clone(),
                 };
                 let anchor = anchor.as_deref().map(parse_iso_zoned).transpose()?;
+                // A date-only occurrence is due all day. Skip past days, but
+                // allow today's occurrence when completing an earlier one.
+                let cutoff = if date_only {
+                    completion_now
+                        .start_of_day()
+                        .and_then(|z| z.checked_sub(jiff::Span::new().nanoseconds(1)))
+                        .map_err(|e| crate::Error::Other(format!("day start: {e}")))?
+                } else {
+                    completion_now.clone()
+                };
                 (|| {
-                    let next = crate::recurrence::next_fixed(
-                        &rec,
-                        anchor.as_ref(),
-                        &current,
-                        &completion_now,
-                    )?;
+                    let next =
+                        crate::recurrence::next_fixed(&rec, anchor.as_ref(), &current, &cutoff)?;
                     // Chaining keeps the current deadline's clock time, so one
                     // occurrence inside a spring-forward gap (01:30 → 02:30)
                     // moved every later one too. Re-apply the rule's wall-clock
@@ -857,7 +867,7 @@ pub fn mark_done_noted(
                     let Some(time) = explicit_time.as_ref().or(anchor.as_ref()) else {
                         return Ok(next);
                     };
-                    let floor = current.clone().max(completion_now.clone());
+                    let floor = current.clone().max(cutoff);
                     let mut z = combine_date_with_time(&next, time)?;
                     while z <= floor {
                         z = combine_date_with_time(
@@ -898,12 +908,6 @@ pub fn mark_done_noted(
         };
         series_ended = next_z.is_none();
         if let Some(next_z) = next_z {
-            // A date-only deadline is due all day; its next occurrence must be
-            // date-only too, not a midnight timestamp that is overdue at 00:00.
-            let date_only = matches!(
-                current_deadline.as_deref().map(parse_when),
-                Some(Ok(When::Date(_)))
-            );
             let next_iso = if date_only {
                 next_z.date().to_string()
             } else {
@@ -4261,6 +4265,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((time.hour(), time.minute()), (1, 30));
+    }
+
+    #[test]
+    fn overdue_fixed_day_advances_to_today_then_tomorrow() {
+        let (_dir, db) = fresh_db();
+        let today = crate::dates::now_in_operator_tz().unwrap().date();
+        let mut new = NewTask::minimal("water plants");
+        new.deadline = Some(today.yesterday().unwrap().to_string());
+        let ext = Extensions {
+            recurrence: Some(crate::recurrence::parse("every day").unwrap()),
+            ..Default::default()
+        };
+        let task = create_with_extensions(&db, new, ext, &EventCtx::test()).unwrap();
+        for date in [today, today.tomorrow().unwrap()] {
+            let current = resolve_for_lookup(&db, &task.id, true).unwrap();
+            assert_eq!(
+                mark_done(&db, &current, &EventCtx::test()).unwrap(),
+                DoneOutcome::Advanced {
+                    next_deadline: date.to_string()
+                }
+            );
+        }
     }
 
     #[test]
