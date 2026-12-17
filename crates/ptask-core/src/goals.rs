@@ -856,7 +856,20 @@ pub fn orphans(db: &Db) -> Result<Vec<GoalTask>> {
             });
         }
     }
-    out.sort_by(|a, b| a.pt_id.cmp(&b.pt_id).then(a.id.cmp(&b.id)));
+    // PT-N identifiers are minted from a numeric counter.
+    let number = |task: &GoalTask| {
+        task.pt_id.as_deref().map(|id| {
+            id.strip_prefix("PT-")
+                .and_then(|n| n.parse::<i64>().ok())
+                .unwrap_or(i64::MAX)
+        })
+    };
+    out.sort_by(|a, b| {
+        number(a)
+            .cmp(&number(b))
+            .then_with(|| a.pt_id.cmp(&b.pt_id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(out)
 }
 
@@ -1133,6 +1146,16 @@ mod tests {
         expect_kids.sort();
         assert_eq!(kids, expect_kids);
         assert_eq!(s1.rollup, Rollup { open: 2, done: 1 });
+    }
+
+    #[test]
+    fn orphans_order_task_numbers_numerically() {
+        let (_dir, db) = fresh();
+        let expected: Vec<_> = (1..=12)
+            .map(|i| add_task(&db, &format!("loose {i}")).pt_id)
+            .collect();
+        let ids: Vec<_> = orphans(&db).unwrap().into_iter().map(|t| t.pt_id).collect();
+        assert_eq!(ids, expected);
     }
 
     #[test]
