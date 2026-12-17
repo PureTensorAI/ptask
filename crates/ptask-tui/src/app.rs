@@ -40,6 +40,7 @@ pub struct App {
     pub peek_open: bool,
     /// Cached detail; invalidated when selection or task list changes.
     pub peek_detail: Option<TaskDetail>,
+    pub peek_open_blockers: usize,
     /// task_uuid of the currently-cached peek_detail, for invalidation.
     pub peek_uuid: Option<String>,
 
@@ -145,6 +146,7 @@ impl App {
             viewport_rows: 20,
             peek_open: false,
             peek_detail: None,
+            peek_open_blockers: 0,
             peek_uuid: None,
             filtered,
             filter_query: String::new(),
@@ -225,9 +227,18 @@ impl App {
         if self.peek_uuid.as_deref() == Some(task.id.as_str()) {
             return;
         }
-        match tasks::load_detail(&self.db, &task.id) {
-            Ok(d) => {
+        let detail = tasks::load_detail(&self.db, &task.id).and_then(|d| {
+            let open = if d.depends_on.is_empty() {
+                0
+            } else {
+                tasks::open_blockers(&self.db, &task.id)?.len()
+            };
+            Ok((d, open))
+        });
+        match detail {
+            Ok((d, open)) => {
                 self.peek_uuid = Some(task.id.clone());
+                self.peek_open_blockers = open;
                 self.peek_detail = Some(d);
             }
             Err(e) => {
@@ -643,6 +654,39 @@ mod tests {
     use super::*;
     use ptask_core::NewTask;
     use ptask_core::event_log::EventCtx;
+
+    #[test]
+    fn peek_only_reports_open_prerequisites() {
+        let (_dir, db) = fresh_db();
+        let ctx = EventCtx::test();
+        let pre = tasks::create(&db, NewTask::minimal("prerequisite"), &ctx).unwrap();
+        let dep = tasks::create(&db, NewTask::minimal("dependent"), &ctx).unwrap();
+        tasks::add_dependency(&db, &dep.id, &pre.id, &ctx).unwrap();
+        let render = || {
+            let mut app = App::new(db.clone()).unwrap();
+            let row = app
+                .visible()
+                .iter()
+                .position(|&i| app.tasks[i].id == dep.id)
+                .unwrap();
+            app.list_state.select(Some(row));
+            app.peek_open = true;
+            app.refresh_peek();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        assert!(render().contains("by 1 prerequisite"));
+        tasks::mark_done(&db, &pre, &ctx).unwrap();
+        assert!(!render().contains("by 1 prerequisite"));
+    }
 
     fn fresh_db() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
