@@ -588,6 +588,20 @@ header .ic,.today .ic{width:17px;height:17px}
 h1{font-size:clamp(26px,2.1vw,32px);line-height:1.25;font-weight:650;letter-spacing:-.04em}
 #scope-chip{font-size:12px;color:var(--daccent);background:var(--panel2);padding:4px 9px;border-radius:7px}
 #chips{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--gap);margin-bottom:24px}
+/* Flow strip: tasks added and done in every window at once (30m to 7d),
+   under the metric tiles on every breakpoint. A cell opens the by-actor split. */
+#flux{grid-template-columns:auto repeat(5,minmax(0,1fr));margin:calc(var(--gap) - 24px) 0 24px;
+  border:var(--card-border);border-radius:var(--radius);background:var(--panel);overflow:hidden}
+#flux>*{display:flex;align-items:center;gap:6px 14px;padding:11px clamp(10px,1.4vw,22px);font-size:13px;min-width:0}
+#flux>*+*{border-left:1px solid var(--border)}
+#flux>span{color:var(--muted);font-weight:560}
+#flux small{color:var(--muted);font-size:12px;font-weight:560;margin-right:auto;white-space:nowrap}
+#flux b{font-weight:640;font-variant-numeric:tabular-nums;white-space:nowrap}
+#flux b i{font-style:normal;font-weight:480;font-size:11.5px;color:var(--muted);margin-left:4px}
+#flux .add{color:#b9a3ff}
+#flux .cls{color:#79b6ff}
+#flux button:is(:hover,[aria-pressed=true]){background:color-mix(in srgb,#70acff 7%,var(--panel))}
+#flux button[aria-pressed=true] small{color:#fff}
 .metric{
   display:grid;grid-template-columns:auto 1fr;align-items:center;text-align:left;column-gap:15px;row-gap:4px;
   padding:20px clamp(12px,1.5vw,24px);border:var(--card-border);border-radius:var(--radius);
@@ -685,12 +699,6 @@ select option{background:var(--panel);color:var(--text)}
 .sample:last-child span{right:10%}
 .sample:first-of-type span{left:0}
 .sample small{position:absolute;top:calc(100% + 10px);white-space:nowrap;font-size:10.5px}
-#flux>button{display:flex;align-items:center;gap:16px;width:100%;border-top:var(--card-border);padding:15px 21px;font-size:12px;color:var(--muted)}
-#flux>button:hover{color:#fff}
-#flux span{display:flex;gap:6px;align-items:center}
-#flux span:last-child{margin-left:auto}
-#flux i{width:7px;height:7px;border-radius:50%;background:#a88bff}
-#flux span:nth-child(2) i{background:#519aff}
 #agenda{padding:0 21px 6px}
 #agenda button{display:flex;align-items:center;width:100%;gap:13px;padding:15px 0;text-align:left}
 #agenda button+button{border-top:1px solid var(--border)}
@@ -701,9 +709,9 @@ select option{background:var(--panel);color:var(--text)}
 #agenda time small{text-transform:uppercase;font-size:10px;letter-spacing:.05em;color:#91baff}
 #agenda span small{font-size:11px;color:var(--dim);display:block;margin-top:4px}
 /* Single active view. The queue and metrics are shared between overview and all tasks. */
-main>section,#chips,#overview{display:none}
+main>section,#chips,#flux,#overview{display:none}
 @media(min-width:641px){.lane-tabs{display:none}}
-body:is([data-view=crit],[data-view=tasks]) :is(#chips,#overview){display:grid}
+body:is([data-view=crit],[data-view=tasks]) :is(#chips,#flux,#overview){display:grid}
 [data-view=tasks] #overview{grid-template-columns:minmax(0,1fr)}
 [data-view=tasks] .rail{display:none}
 [data-view=lanes] #lanes-sec,[data-view=approvals] #approvals,[data-view=recent] #recent-sec,
@@ -798,6 +806,11 @@ html:has(.menu-open),html.sheet-open,html:has(.modal:not([hidden])){overflow:hid
   .wrap{padding-top:20px}
   .page-top{margin-bottom:17px}
   #chips{margin-bottom:16px}
+  #flux{grid-template-columns:repeat(5,minmax(0,1fr));margin:calc(var(--gap) - 16px) 0 16px}
+  #flux>span,#flux b i{display:none}
+  #flux>button{flex-wrap:wrap;justify-content:center;padding:9px 2px;gap:2px 9px;border-left:0}
+  #flux>button+button{border-left:1px solid var(--border)}
+  #flux small{flex-basis:100%;text-align:center;margin:0}
 }
 @media(max-width:640px){
   :root{--header:62px;--radius:11px;--gutter:12px;--gap:5px}
@@ -868,6 +881,8 @@ html:has(.menu-open),html.sheet-open,html:has(.modal:not([hidden])){overflow:hid
   header:has(.rec) .capbtn{inset-inline:var(--gutter)}
   .wrap{padding-block:12px calc(var(--tabs) + 20px)}
   .page-top,#chips{margin-bottom:12px}
+  #flux{margin:calc(var(--gap) - 12px) 0 12px}
+  #flux>button{min-height:44px;gap:1px 7px}
   .today{font-size:12px}
   #main .domains{display:flex;overflow-x:auto;scrollbar-width:none;background:#191d26;
     padding:3px;border-radius:12px;margin-bottom:12px;gap:2px}
@@ -1035,6 +1050,7 @@ html:has(.menu-open),html.sheet-open,html:has(.modal:not([hidden])){overflow:hid
   <p id="board-scope" role="status" hidden></p>
   <div class="capres" id="capres" role="status" aria-live="polite" hidden></div>
   <div id="chips" aria-label="Task filters"></div>
+  <div id="flux" role="group" aria-label="Tasks added and done by time window, all domains"></div>
   <div id="overview">
     <section id="critical-sec" class="surface">
       <div class="panel-head">
@@ -1054,7 +1070,6 @@ html:has(.menu-open),html.sheet-open,html:has(.modal:not([hidden])){overflow:hid
           <h2 title="Done tasks grouped by last update in UTC">Completed</h2><label class="period"><select id="period" aria-label="Chart period"><option value="7">7 days</option><option value="14">14 days</option><option value="21">21 days</option></select><svg class="ic" aria-hidden="true"><use href="#i-down"/></svg></label>
         </div>
         <div id="plot"></div>
-        <div id="flux"></div>
       </section>
       <section class="surface" id="upcoming">
         <div class="panel-head"><h2>Upcoming deadlines</h2><button class="link" data-filter="dated" aria-label="View all deadlines" title="View all deadlines"><svg class="ic" aria-hidden="true"><use href="#i-right"/></svg></button></div>
@@ -1701,7 +1716,13 @@ function pickPriority(level){
    +added/−done counts from the last stats payload so the choice is informed. */
 function openFluxMenu(ev,el){
   ev.preventDefault();
-  rememberInvoker('[data-act="flux"]');
+  const w=el.dataset.w;
+  if(w&&w!==_fluxWin){
+    _fluxWin=w; localStorage.setItem('ptask-flux-win',w);
+    if(_lastStats) renderChips(_lastStats);
+    el=fluxCell()||el;
+  }
+  rememberInvoker(`[data-act="flux"][data-w="${_fluxWin}"]`);
   _popupOpen=true; _pmId=null; _pmCur=null;
   const wins=(_lastStats&&_lastStats.flux&&_lastStats.flux.windows)||['30m','1h','6h','24h','7d'];
   const bw=(_lastStats&&_lastStats.flux&&_lastStats.flux.by_window)||{};
@@ -1746,12 +1767,13 @@ function fluxActorsHtml(fd){
     }).join('')+
     `</ul>`;
 }
+function fluxCell(){return document.querySelector(`[data-act="flux"][data-w="${_fluxWin}"]`);}
 function pickFlux(w){
   const changed=w&&w!==_fluxWin;
   if(changed){ _fluxWin=w; localStorage.setItem('ptask-flux-win',w); }
   closePopups();
   if(changed&&_lastStats) renderChips(_lastStats);   // instant, off cached stats
-  const nb=$('[data-act="flux"]'); if(nb) nb.focus({preventScroll:true});
+  const nb=fluxCell(); if(nb) nb.focus({preventScroll:true});
 }
 function confirmDone(id){
   rememberInvoker(`[data-id="${id}"] .btn-done`);
@@ -2164,9 +2186,18 @@ let _lastStats=null, _pendingTotal=null;
 function partialBoard(){return _pendingTotal==null?_pendingAll.length>=5000:_pendingTotal>_pendingAll.length;}
 function loadedScope(){return partialBoard()?' among loaded tasks':'';}
 let _fluxWin=localStorage.getItem('ptask-flux-win')||'24h';
-function fluxData(s){
-  const f=s&&s.flux&&s.flux.by_window; if(!f) return null;
-  return f[_fluxWin]||f['24h']||null;
+/* One cell per window, so no range has to be picked to read the counts. */
+function fluxStripHtml(s){
+  const f=s&&s.flux, bw=f&&f.by_window; if(!bw) return '';
+  const wins=(f.windows||Object.keys(FLUX_NAMES)).filter(w=>bw[w]);
+  if(!wins.length) return '';
+  return `<span title="Tasks added and done in each window, all domains">Last</span>`+wins.map(w=>{
+    const fd=bw[w], name=FLUX_NAMES[w]||w;
+    return `<button data-act="flux" data-w="${esc(w)}" aria-haspopup="menu" aria-pressed="${w===_fluxWin}" `+
+      `aria-label="Last ${esc(name)}: ${fd.added} added, ${fd.done} done. Show contributors" `+
+      `title="Last ${esc(name)}, all domains · ${fd.added_human} operator and ${fd.added_robot} automatic additions · ${fd.done} done">`+
+      `<small>${esc(w)}</small><b class="add">+${fd.added}<i>added</i></b><b class="cls">−${fd.done}<i>done</i></b></button>`;
+  }).join('');
 }
 const filters={
   all:{label:'Open tasks',glyph:'layers',color:'#70acff',test:()=>true},
@@ -2185,10 +2216,7 @@ function renderChips(s){
     return `<button class="metric" style="--tint:${f.color}" data-filter="${key}" aria-pressed="${_view==='tasks'&&_filter===key}">
       <span>${icon(f.glyph)}</span><b>${n}</b><small>${isPhone()&&key==='due'?'Due 7d':label}</small></button>`;
   }).join('');
-  const fd=fluxData(s), win=_fluxWin;
-  $('#flux').innerHTML=!fd?'':
-    `<button data-act="flux" aria-haspopup="menu" title="All domains · ${fd.added_human} operator and ${fd.added_robot} automatic additions. Select range and see contributors">
-      <span><i></i>${fd.added} added</span><span><i></i>${fd.done} done</span><span>${esc(win)} ${icon('down')}</span></button>`;
+  $('#flux').innerHTML=fluxStripHtml(s);
   $('#ver').textContent='v'+s.version;
 }
 /* /api/stats returns only non-empty UTC days. Keep zero days on the axis. */
