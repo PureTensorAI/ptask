@@ -982,6 +982,26 @@ def pt_exec(args: list[str]) -> tuple[bool, str]:
         return False, f"exec error: {e}"
 
 
+_PT_DONE_EXPECTED_DEADLINE = False
+
+
+def pt_done_supports_expected_deadline() -> bool:
+    """Whether the installed pt accepts `pt done --expected-deadline`.
+
+    The sidecar often runs ahead of the installed binary; an old pt rejects
+    the unknown flag (rc=2), which would fail every close. Probe `pt done
+    --help` and cache only a positive answer, so upgrading pt is noticed
+    without a sidecar restart.
+    """
+    global _PT_DONE_EXPECTED_DEADLINE
+    if _PT_DONE_EXPECTED_DEADLINE:
+        return True
+    ok, msg = pt_exec(["done", "--help"])
+    if ok and "--expected-deadline" in msg:
+        _PT_DONE_EXPECTED_DEADLINE = True
+    return _PT_DONE_EXPECTED_DEADLINE
+
+
 def _pt_dashboard_env(*, actor: str | None = None) -> dict[str, str]:
     """Env for dashboard-originated pt children.
 
@@ -1747,7 +1767,8 @@ class Handler(BaseHTTPRequestHandler):
             if expected is not None and (not isinstance(expected, str) or len(expected) > 64):
                 return self._json({"error": "expected_deadline must be a string"}, 400)
             args = (["done"] + ([f"--note={note}"] if note is not None else [])
-                    + ([f"--expected-deadline={expected}"] if expected is not None else [])
+                    + ([f"--expected-deadline={expected}"]
+                       if expected is not None and pt_done_supports_expected_deadline() else [])
                     + ["--", tid])
             ok, msg = pt_exec(args)
             if not ok and PT_STALE_MARKER in msg:
