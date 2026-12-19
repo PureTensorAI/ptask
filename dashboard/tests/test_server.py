@@ -537,6 +537,66 @@ class DoneBlockedTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertFalse(body["ok"])
 
+class DoneExpectedDeadlineProbeTests(unittest.TestCase):
+    """A sidecar ahead of the installed pt must not send a flag pt rejects."""
+
+    def _stub(self, tmp, has_flag):
+        log = Path(tmp) / "calls.log"
+        stub = Path(tmp) / "pt"
+        help_text = "Usage: pt done [OPTIONS]\\n" + (
+            "      --expected-deadline <D>\\n" if has_flag else "")
+        stub.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {log}\n'
+            'if [ "$1" = done ] && [ "$2" = --help ]; then\n'
+            f"  printf '{help_text}'; exit 0\n"
+            "fi\n"
+            + ("" if has_flag else
+               'for a in "$@"; do case "$a" in --expected-deadline*) '
+               'echo "error: unexpected argument" >&2; exit 2;; esac; done\n')
+            +
+            "echo ok\n")
+        stub.chmod(0o755)
+        return stub, log
+
+    def _close(self, has_flag):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub(tmp, has_flag)
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port)
+            try:
+                with mock.patch.object(server, "PT_BIN", str(stub)), \
+                        mock.patch.object(server, "_PT_DONE_EXPECTED_DEADLINE", False):
+                    connection.request(
+                        "POST", "/api/tasks/PT-3/done",
+                        body=json.dumps({"expected_deadline": "2099-01-01"}).encode(),
+                        headers={"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    status = response.status
+                    response.read()
+                    cached = server._PT_DONE_EXPECTED_DEADLINE
+                return status, log.read_text(), cached
+            finally:
+                connection.close()
+                httpd.shutdown()
+                thread.join(timeout=2)
+                httpd.server_close()
+
+    def test_old_pt_without_the_flag_still_closes_and_is_not_cached(self):
+        status, calls, cached = self._close(has_flag=False)
+        self.assertEqual(status, 200)
+        self.assertNotIn("--expected-deadline=", calls)
+        self.assertFalse(cached)
+
+    def test_pt_with_the_flag_gets_it_and_the_probe_is_cached(self):
+        status, calls, cached = self._close(has_flag=True)
+        self.assertEqual(status, 200)
+        self.assertIn("done --expected-deadline=2099-01-01 -- PT-3", calls)
+        self.assertTrue(cached)
+
+
 class TaskNoteTests(unittest.TestCase):
     """Notes and closure evidence reach `pt` as data, never as flags."""
 
@@ -567,6 +627,30 @@ class TaskNoteTests(unittest.TestCase):
         status, _, execute = self._post("/api/tasks/PT-3/done", {"note": note})
         self.assertEqual(status, 200)
         execute.assert_called_once_with(["done", f"--note={note}", "--", "PT-3"])
+
+    def test_done_forwards_the_expected_deadline_as_one_option(self):
+        with mock.patch.object(server, "pt_done_supports_expected_deadline",
+                               return_value=True):
+            status, _, execute = self._post(
+                "/api/tasks/PT-3/done", {"expected_deadline": "2099-01-01"})
+        self.assertEqual(status, 200)
+        execute.assert_called_once_with(
+            ["done", "--expected-deadline=2099-01-01", "--", "PT-3"])
+
+    def test_done_expected_deadline_must_be_a_string(self):
+        status, _, execute = self._post("/api/tasks/PT-3/done", {"expected_deadline": 5})
+        self.assertEqual(status, 400)
+        execute.assert_not_called()
+
+    def test_done_stale_occurrence_is_a_422(self):
+        msg = ("PT-3 changed since it was read: the occurrence is now due 2099-01-02 "
+               "(already completed or edited); nothing was advanced")
+        with mock.patch.object(server, "pt_done_supports_expected_deadline",
+                               return_value=True):
+            status, body, _ = self._post(
+                "/api/tasks/PT-3/done", {"expected_deadline": "2099-01-01"}, result=(False, msg))
+        self.assertEqual(status, 422)
+        self.assertEqual(body, {"ok": False, "message": msg})
 
     def test_dismiss_note_is_passed_on(self):
         status, _, execute = self._post("/api/tasks/PT-4/dismiss", {"note": "duplicate of PT-1"})
