@@ -2058,7 +2058,9 @@ fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
         // rest of the list half-applied; every failure is reported.
         let resolved = match &manifest {
             Some(targets) => match &targets[index].task_uuid {
-                Ok(uuid) => tasks::resolve_for_lookup(db, uuid, true).map_err(|e| e.to_string()),
+                // The manifest holds exact primary keys (possibly legacy
+                // non-UUID ones); never re-resolve them as a user query.
+                Ok(uuid) => tasks::task_by_uuid(db, uuid).map_err(|e| e.to_string()),
                 Err(error) => Err(error.clone()),
             },
             None => tasks::resolve(db, query).map_err(|e| e.to_string()),

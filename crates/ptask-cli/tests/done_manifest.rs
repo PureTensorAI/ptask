@@ -102,3 +102,23 @@ fn blocked_target_retries_the_original_uuid() {
     assert_eq!(retry[1]["outcome"], "completed");
     assert_eq!(pt.json(&["show", "PT-4"])["status"], "todo");
 }
+
+#[test]
+fn manifest_ids_are_exact_keys_not_user_queries() {
+    // A migrated row whose primary key is the bare string "1" must not be
+    // re-resolved as the PT-number query "1" (which is another task).
+    let pt = setup();
+    let db = ptask_core::Db::open(pt.dir.path().join("tasks.db")).unwrap();
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+             VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    pt.ok(&["--idempotency-key", "close99", "done", "PT-99", "PT-2"]);
+    assert_eq!(pt.json(&["show", "PT-1"])["status"], "todo");
+    assert_eq!(pt.json(&["show", "PT-99"])["status"], "done");
+}
