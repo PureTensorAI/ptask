@@ -4074,6 +4074,57 @@ fn cmd_search(db: &Db, a: SearchArgs) -> Result<()> {
     })
 }
 
+/// The tasks a keyed bulk command selected, fixed at first run. A retry under
+/// the same key replays this selection instead of re-evaluating the filter,
+/// so tasks that match only later are never touched. The key is bound to the
+/// command fingerprint (filter and action) and actor by `check_replay`; an
+/// empty selection is journaled too.
+fn bulk_manifest(db: &Db, expr: &ptask_core::filter::Expr) -> Result<Vec<ptask_core::Task>> {
+    use ptask_core::event_log::{ReplayCheck, check_replay, record};
+    let ctx = cli_ctx();
+    let key = ctx.event_uuid.as_deref().expect("keyed bulk");
+    let check = ReplayCheck {
+        actor: &ctx.actor,
+        task_uuid: None,
+        event_types: &["command.bulk_manifest"],
+        command: ctx.command.as_ref(),
+    };
+    let load = || -> Result<Vec<ptask_core::Task>> {
+        let payload: String = db.get()?.query_row(
+            "SELECT payload FROM pt_event_log WHERE uuid = ?1",
+            [key],
+            |r| r.get(0),
+        )?;
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        let ids: Vec<String> = serde_json::from_value(payload["task_uuids"].clone())?;
+        // A task deleted since the first run simply drops out.
+        Ok(ids
+            .iter()
+            .filter_map(|id| tasks::task_by_uuid(db, id).ok())
+            .collect())
+    };
+    if check_replay(db, key, &check)?.is_some() {
+        return load();
+    }
+    let matches = tasks::list_with_filter(db, Some(expr), Some("pending"), None, usize::MAX)?;
+    let ids: Vec<&str> = matches.iter().map(|t| t.id.as_str()).collect();
+    if let Err(error) = record(
+        db,
+        key,
+        None,
+        "command.bulk_manifest",
+        &serde_json::json!({"task_uuids": ids}),
+        &ctx,
+    ) {
+        // A concurrent invocation may have bound this key first.
+        if check_replay(db, key, &check)?.is_some() {
+            return load();
+        }
+        return Err(error.into());
+    }
+    Ok(matches)
+}
+
 fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
     let expr = ptask_core::filter::parse(&a.filter).map_err(anyhow::Error::msg)?;
     // Validate before the dry run returns: `--set-priority bogus --dry-run`
@@ -4093,7 +4144,11 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
     } else {
         anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
     };
-    let matches = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?;
+    let matches = if cli_idempotency_key().is_some() && !a.dry_run {
+        bulk_manifest(db, &expr)?
+    } else {
+        tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?
+    };
     let report = |failures: &[(String, String)]| {
         serde_json::json!({
             "filter": a.filter,

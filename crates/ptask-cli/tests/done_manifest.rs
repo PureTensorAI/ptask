@@ -122,3 +122,30 @@ fn manifest_ids_are_exact_keys_not_user_queries() {
     assert_eq!(pt.json(&["show", "PT-1"])["status"], "todo");
     assert_eq!(pt.json(&["show", "PT-99"])["status"], "done");
 }
+
+#[test]
+fn keyed_bulk_retry_keeps_its_original_selection() {
+    let pt = Pt::new();
+    pt.ok(&["add", "--raw", "original batchtag"]);
+    let bulk = [
+        "--idempotency-key",
+        "bulk1",
+        "bulk",
+        "search: batchtag",
+        "--dismiss",
+    ];
+    pt.ok(&bulk);
+    pt.ok(&["add", "--raw", "new arrival batchtag"]);
+    pt.ok(&bulk);
+    assert_eq!(pt.json(&["show", "PT-2"])["status"], "todo");
+    // A different filter under the same key is refused.
+    let other = pt.run(&[
+        "--idempotency-key",
+        "bulk1",
+        "bulk",
+        "search: arrival",
+        "--dismiss",
+    ]);
+    assert!(!other.status.success());
+    assert_eq!(pt.json(&["show", "PT-2"])["status"], "todo");
+}
