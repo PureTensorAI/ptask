@@ -893,6 +893,51 @@ pub(crate) fn clear_duplicate_of(tx: &rusqlite::Connection, task_uuid: &str) -> 
     Ok(())
 }
 
+/// Restore a `depends_on` edge during an unmerge, refusing when it would
+/// close a cycle in the graph as it stands now (other actors may have
+/// changed the surrounding edges since the merge). The error aborts the undo
+/// transaction, so nothing is applied.
+fn restore_dependency(
+    tx: &rusqlite::Transaction<'_>,
+    from: &str,
+    to: &str,
+    now: &str,
+) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_links
+          WHERE from_uuid=?1 AND to_uuid=?2 AND kind='depends_on')",
+        params![from, to],
+        |r| r.get(0),
+    )?;
+    if present {
+        return Ok(());
+    }
+    let cycle: bool = tx.query_row(
+        "WITH RECURSIVE reach(id) AS (
+             SELECT ?1
+             UNION
+             SELECT l.to_uuid FROM task_links l JOIN reach r ON l.from_uuid = r.id
+             WHERE l.kind = 'depends_on'
+         )
+         SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+        params![to, from],
+        |r| r.get(0),
+    )?;
+    if cycle {
+        return Err(crate::Error::Other(
+            "undoing the merge would restore a dependency that now creates a cycle; \
+             nothing was undone"
+                .into(),
+        ));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
+         VALUES (?1, ?2, 'depends_on', ?3)",
+        params![from, to, now],
+    )?;
+    Ok(())
+}
+
 /// Reverse a merge whose duplicate is `duplicate_uuid`, using the
 /// `task.merged_in` payload. No-op when there is no `duplicate_of` link.
 /// Called from undo before the duplicate is reopened.
@@ -937,11 +982,7 @@ pub(crate) fn unmerge_if_needed(
                     params![dep, canon],
                 )?;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
-                 VALUES (?1, ?2, 'depends_on', ?3)",
-                params![dep, duplicate_uuid, now],
-            )?;
+            restore_dependency(tx, &dep, duplicate_uuid, &now)?;
             let mut change =
                 serde_json::json!({ "task_uuid": dep, "depends_on_added": duplicate_uuid });
             if !kept {
@@ -960,11 +1001,7 @@ pub(crate) fn unmerge_if_needed(
             .and_then(|v| v.as_bool())
             == Some(true)
         {
-            tx.execute(
-                "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
-                 VALUES (?1, ?2, 'depends_on', ?3)",
-                params![canon, duplicate_uuid, now],
-            )?;
+            restore_dependency(tx, &canon, duplicate_uuid, &now)?;
             crate::tasks::record_event_tx(
                 tx,
                 &sub_ctx(ctx, &format!("undep:{canon}")),

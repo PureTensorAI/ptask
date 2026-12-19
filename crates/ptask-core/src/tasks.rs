@@ -5152,6 +5152,37 @@ mod tests {
     }
 
     #[test]
+    fn undo_merge_refuses_to_restore_a_dependency_cycle() {
+        let (_dir, db) = fresh_db();
+        let a = ctx_as("a", "cli");
+        let b = ctx_as("b", "cli");
+        let make = |s| create(&db, NewTask::minimal(s), &a).unwrap();
+        let x = make("X");
+        let d = make("D");
+        let p = make("P");
+        let c = make("C");
+        add_dependency(&db, &x.id, &d.id, &a).unwrap();
+        add_dependency(&db, &d.id, &p.id, &a).unwrap();
+        crate::dupes::merge(&db, &d.id, &c.id, None, &a).unwrap();
+        remove_dependency(&db, &x.id, &c.id, &b).unwrap();
+        add_dependency(&db, &p.id, &x.id, &b).unwrap();
+        assert!(
+            undo_last(&db, &a).is_err(),
+            "undo must not create X -> D -> P -> X"
+        );
+        let links: i64 = db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM task_links WHERE from_uuid=?1 AND to_uuid=?2",
+                [&x.id, &d.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 0, "refused undo must leave the graph untouched");
+    }
+
+    #[test]
     fn undo_skips_another_surface_sharing_the_default_actor() {
         // Regression (round 2, 1a): an unconfigured `pt mcp` journals as
         // actor "shell" like the CLI, so `pt undo --yes` deleted the task an
