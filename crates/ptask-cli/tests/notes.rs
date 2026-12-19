@@ -227,3 +227,36 @@ fn remote_notes_round_trip_through_pt_serve() {
     let shown = pt.json(&["remote", "show", "PT-1", "--url", url]);
     assert_eq!(shown["detail"]["notes"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn export_git_commits_only_the_export_files() {
+    let pt = Pt::new();
+    pt.ok(&["add", "--raw", "alpha"]);
+    let out = pt.dir.path().join("export");
+    std::fs::create_dir_all(&out).unwrap();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&out)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {:?}", o);
+        String::from_utf8(o.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    std::fs::write(out.join("private.txt"), "private fixture\n").unwrap();
+    std::fs::write(out.join("staged.txt"), "staged work\n").unwrap();
+    git(&["add", "staged.txt"]);
+    let o = pt.run(&["export", "--out", out.to_str().unwrap(), "--git"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let tree = git(&["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(tree.contains("tasks.jsonl"), "{tree}");
+    assert!(!tree.contains("private.txt"), "{tree}");
+    assert!(!tree.contains("staged.txt"), "{tree}");
+    // The operator's staged change is still staged, not swallowed.
+    assert!(git(&["diff", "--cached", "--name-only"]).contains("staged.txt"));
+}

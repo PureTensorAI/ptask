@@ -3365,13 +3365,25 @@ fn cmd_export(db: &Db, a: ExportArgs) -> Result<()> {
         if !out.join(".git").exists() {
             run_git_checked(&out, &["init", "-q"])?;
         }
-        run_git_checked(&out, &["add", "-A"])?;
+        // Only the export's own files: the output directory may be an
+        // existing repository with unrelated or already-staged content.
+        let files = [
+            "tasks.jsonl",
+            "task_links.jsonl",
+            "task_labels.jsonl",
+            "task_notes.jsonl",
+        ];
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(&files);
+        run_git_checked(&out, &add)?;
         let msg = format!(
             "pt export: {} tasks, {} links, {} labels, {} notes",
             nt, nl, nb, nn
         );
-        if git_has_staged_changes(&out)? {
-            run_git_checked(&out, &["commit", "-q", "-m", &msg])?;
+        if git_has_staged_changes_in(&out, &files)? {
+            let mut commit = vec!["commit", "-q", "-m", &msg, "--"];
+            commit.extend_from_slice(&files);
+            run_git_checked(&out, &commit)?;
             println!("{}", ui::note(&format!("committed: {msg}")));
         } else {
             println!(
@@ -3405,8 +3417,18 @@ fn run_git_checked(out: &std::path::Path, args: &[&str]) -> Result<std::process:
     );
 }
 
+#[cfg(test)]
 fn git_has_staged_changes(out: &std::path::Path) -> Result<bool> {
-    let args = ["diff", "--cached", "--quiet", "--exit-code"];
+    git_has_staged_changes_in(out, &[])
+}
+
+/// Staged changes limited to `paths` (the whole index when empty).
+fn git_has_staged_changes_in(out: &std::path::Path, paths: &[&str]) -> Result<bool> {
+    let mut args = vec!["diff", "--cached", "--quiet", "--exit-code"];
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend_from_slice(paths);
+    }
     let output = run_git(out, &args)?;
     match output.status.code() {
         Some(0) => Ok(false),
