@@ -877,6 +877,11 @@ struct DoneArgs {
     /// the claim never expires on its own.
     #[arg(long, requires = "claim_next")]
     lease: Option<String>,
+    /// The deadline (occurrence) the caller saw. A recurring task whose
+    /// deadline has since moved is refused instead of advancing a second
+    /// time; "" means the task had no deadline. One task only.
+    #[arg(long = "expected-deadline")]
+    expected_deadline: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1075,7 +1080,7 @@ fn is_stdin_note(text: &[String]) -> bool {
 /// `--claim-next` (and `--lease` when given) change what the command does,
 /// so they are part of the fingerprint when set.
 fn fingerprint_done(a: &DoneArgs) -> String {
-    if a.note.is_none() && !a.claim_next {
+    if a.note.is_none() && !a.claim_next && a.expected_deadline.is_none() {
         return format!("Done(DoneArgs {{ queries: {:?} }})", a.queries);
     }
     let mut inner = format!("queries: {:?}", a.queries);
@@ -1087,6 +1092,9 @@ fn fingerprint_done(a: &DoneArgs) -> String {
     }
     if let Some(lease) = &a.lease {
         inner.push_str(&format!(", lease: {:?}", Some(lease)));
+    }
+    if let Some(expected) = &a.expected_deadline {
+        inner.push_str(&format!(", expected_deadline: {:?}", Some(expected)));
     }
     format!("Done(DoneArgs {{ {inner} }})")
 }
@@ -2045,6 +2053,9 @@ fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
         None
     };
     let multi = a.queries.len() > 1;
+    if multi && a.expected_deadline.is_some() {
+        anyhow::bail!("--expected-deadline pins one task's occurrence; pass a single task");
+    }
     let manifest = if multi && cli_idempotency_key().is_some() {
         Some(done_manifest(db, &a.queries)?)
     } else {
@@ -2066,6 +2077,16 @@ fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
             None => tasks::resolve(db, query).map_err(|e| e.to_string()),
         };
         let task = match resolved {
+            Ok(t) => t,
+            Err(e) => {
+                failed += 1;
+                report_done_failure(&mut results, query, &e.to_string());
+                continue;
+            }
+        };
+        // Pin the occurrence the caller saw; the core compares it under the
+        // write transaction, so a second completion cannot skip one.
+        let task = match tasks::expect_deadline(task, a.expected_deadline.as_deref()) {
             Ok(t) => t,
             Err(e) => {
                 failed += 1;

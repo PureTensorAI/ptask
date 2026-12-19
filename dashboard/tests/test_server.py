@@ -568,6 +568,26 @@ class TaskNoteTests(unittest.TestCase):
         self.assertEqual(status, 200)
         execute.assert_called_once_with(["done", f"--note={note}", "--", "PT-3"])
 
+    def test_done_forwards_the_expected_deadline_as_one_option(self):
+        status, _, execute = self._post(
+            "/api/tasks/PT-3/done", {"expected_deadline": "2099-01-01"})
+        self.assertEqual(status, 200)
+        execute.assert_called_once_with(
+            ["done", "--expected-deadline=2099-01-01", "--", "PT-3"])
+
+    def test_done_expected_deadline_must_be_a_string(self):
+        status, _, execute = self._post("/api/tasks/PT-3/done", {"expected_deadline": 5})
+        self.assertEqual(status, 400)
+        execute.assert_not_called()
+
+    def test_done_stale_occurrence_is_a_422(self):
+        msg = ("PT-3 changed since it was read: the occurrence is now due 2099-01-02 "
+               "(already completed or edited); nothing was advanced")
+        status, body, _ = self._post(
+            "/api/tasks/PT-3/done", {"expected_deadline": "2099-01-01"}, result=(False, msg))
+        self.assertEqual(status, 422)
+        self.assertEqual(body, {"ok": False, "message": msg})
+
     def test_dismiss_note_is_passed_on(self):
         status, _, execute = self._post("/api/tasks/PT-4/dismiss", {"note": "duplicate of PT-1"})
         self.assertEqual(status, 200)

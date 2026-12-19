@@ -966,6 +966,8 @@ PT_BLOCKED_MARKER = " is blocked by open task(s): "
 # The same class of refusal for a task whose acceptance criteria are not all
 # checked (ptask_core::criteria): a state the operator resolves, not a fault.
 PT_CRITERIA_MARKER = " has unchecked acceptance criteria: "
+# pt's refusal of a stale occurrence (core mark_done_noted).
+PT_STALE_MARKER = " changed since it was read: "
 
 
 def pt_exec(args: list[str]) -> tuple[bool, str]:
@@ -1741,8 +1743,17 @@ class Handler(BaseHTTPRequestHandler):
             note, err = task_note_arg(body)
             if err:
                 return self._json({"error": err}, 400)
-            args = ["done"] + ([f"--note={note}"] if note is not None else []) + ["--", tid]
+            expected = body.get("expected_deadline")
+            if expected is not None and (not isinstance(expected, str) or len(expected) > 64):
+                return self._json({"error": "expected_deadline must be a string"}, 400)
+            args = (["done"] + ([f"--note={note}"] if note is not None else [])
+                    + ([f"--expected-deadline={expected}"] if expected is not None else [])
+                    + ["--", tid])
             ok, msg = pt_exec(args)
+            if not ok and PT_STALE_MARKER in msg:
+                # The occurrence moved since the client read it: nothing was
+                # advanced. Same status the Rust dashboard route answers.
+                return self._json({"ok": False, "message": msg}, 422)
             if not ok and (PT_BLOCKED_MARKER in msg or PT_CRITERIA_MARKER in msg):
                 # pt refused the close: open prerequisites. A conflict the
                 # operator resolves, not a server fault.

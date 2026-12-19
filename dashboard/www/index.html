@@ -1219,7 +1219,7 @@ const PTXT={5:'var(--p5t)',4:'var(--p4t)',3:'var(--p3t)',2:'var(--p2t)',1:'var(-
 const PNAME={5:'CRITICAL',4:'URGENT',3:'HIGH',2:'NORMAL',1:'LOW'};
 let seenCrit=new Set(), first=true;
 let _critExpanded=new Set();   // uuids of critical cards expanded in place (survives 15s refresh)
-let _popupOpen=false, _taskTitle={}, _pmId=null, _pmCur=null, _sev=2;
+let _popupOpen=false, _taskTitle={}, _taskDeadline={}, _pmId=null, _pmCur=null, _sev=2;
 
 /* ---- domain engine: config supplies the hats, while an empty list expands to
    the built-in two-domain classifier. Every renderer consumes this one list. */
@@ -1430,12 +1430,15 @@ function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');se
 
 /* ---- done + quick-add (writes shell out to pt) ---- */
 async function markDone(id,note){
-  const body=note?JSON.stringify({note}):'{}';
+  // Send the occurrence the cockpit displayed so a recurring task is not advanced twice.
+  const seen=Object.prototype.hasOwnProperty.call(_taskDeadline,id)?{expected_deadline:_taskDeadline[id]}:{};
+  const body=JSON.stringify(note?{note,...seen}:seen);
   try{const r=await fetch('/api/tasks/'+encodeURIComponent(id)+'/done',{method:'POST',headers:{'Content-Type':'application/json'},body});
     const j=await r.json(); toast(j.ok?('✓ '+id+' done'+(note?' · evidence noted':'')):('✗ '+(j.message||j.error||'failed'))); if(j.ok) load();
   }catch(e){toast('✗ '+e.message);}
 }
 async function act(id,verb,body){
+  if(verb==='done'&&Object.prototype.hasOwnProperty.call(_taskDeadline,id)) body={...body,expected_deadline:_taskDeadline[id]};
   try{const r=await fetch('/api/tasks/'+encodeURIComponent(id)+'/'+verb,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
     const j=await r.json();
     toast(j.ok?({done:'\u2713 ',dismiss:'\ud83d\uddd1 ',snooze:'\ud83d\udca4 ',reopen:'\u21a9 '}[verb]+(j.pt_id||id)+' '+(j.message||verb)):('\u2717 '+(j.error||j.message||'failed')));
@@ -3009,6 +3012,7 @@ function renderAll(){
   if(_view==='crit'){renderAgenda(pending);renderPlot(_lastStats);}
   seenCrit=new Set(_pendingAll.map(t=>t.id));
   _taskTitle=Object.fromEntries(_pendingAll.map(t=>[t.pt_id||t.id,t.title]));
+  _taskDeadline=Object.fromEntries(_pendingAll.map(t=>[t.pt_id||t.id,t.deadline||'']));
   if(_view==='lanes') renderLanes(pending);
   if(_view==='recent') renderRecent(recentTasks());
   if(_view==='insights'){

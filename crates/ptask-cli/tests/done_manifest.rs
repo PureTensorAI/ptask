@@ -149,3 +149,15 @@ fn keyed_bulk_retry_keeps_its_original_selection() {
     assert!(!other.status.success());
     assert_eq!(pt.json(&["show", "PT-2"])["status"], "todo");
 }
+
+#[test]
+fn done_expected_deadline_advances_a_recurrence_once() {
+    let pt = Pt::new();
+    pt.ok(&["add", "Daily report every day", "--deadline", "2099-01-01"]);
+    let args = ["done", "--expected-deadline", "2099-01-01", "PT-1"];
+    pt.ok(&args);
+    let second = pt.run(&args);
+    assert!(!second.status.success(), "stale occurrence must be refused");
+    let deadline = pt.json(&["show", "PT-1"])["deadline"].to_string();
+    assert!(deadline.contains("2099-01-02"), "{deadline}");
+}
