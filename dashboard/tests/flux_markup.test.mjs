@@ -64,3 +64,32 @@ test("unknown closure times are explicit and Added retains creation time", () =>
   assert.match(renderRecent("closed", [task])["#recent"].innerHTML, /closure time unknown/);
   assert.match(renderRecent("added", [task])["#recent"].innerHTML, /relative:2020-01-01T00:00:00Z/);
 });
+
+function strip(win = "24h") {
+  const esc = shell.match(/const esc=s=>[^\n]*\n/);
+  const names = shell.match(/const FLUX_NAMES=\{[^\n]*\};\n/);
+  const body = shell.match(/\nfunction fluxStripHtml\(s\)\{[\s\S]*?\n\}\n/);
+  assert.ok(esc && names && body, "fluxStripHtml is in index.html");
+  return new Function(`${esc[0]}${names[0]}let _fluxWin=${JSON.stringify(win)};${body[0]}; return fluxStripHtml;`)();
+}
+const cell = (added, done) => ({ added, done, added_human: added, added_robot: 0 });
+
+test("the flow strip shows added and done for every window at once", () => {
+  const html = strip("6h")({ flux: { windows: ["30m", "1h", "6h", "24h", "7d"],
+    by_window: { "30m": cell(0, 0), "1h": cell(1, 2), "6h": cell(3, 4), "24h": cell(5, 6), "7d": cell(70, 80) } } });
+  assert.equal((html.match(/data-act="flux"/g) || []).length, 5);
+  for (const [w, a, d] of [["30m", 0, 0], ["1h", 1, 2], ["6h", 3, 4], ["24h", 5, 6], ["7d", 70, 80]]) {
+    assert.match(html, new RegExp(`data-w="${w}"[^>]*>` +
+      `<small>${w}</small><b class="add">\\+${a}<i>added</i></b><b class="cls">−${d}<i>done</i></b>`));
+  }
+  assert.match(html, /data-w="6h" aria-haspopup="menu" aria-pressed="true"/);
+  assert.equal((html.match(/aria-pressed="true"/g) || []).length, 1);
+});
+
+test("the flow strip is empty without flux data and sits outside the Completed card", () => {
+  assert.equal(strip()({}), "");
+  assert.equal(strip()({ flux: { by_window: {} } }), "");
+  assert.match(shell, /<div id="chips"[^>]*><\/div>\n\s*<div id="flux"/);
+  assert.doesNotMatch(shell.match(/<section class="surface" id="completion">[\s\S]*?<\/section>/)[0], /flux/);
+  assert.match(shell, /:is\(#chips,#flux,#overview\)\{display:grid\}/);
+});
