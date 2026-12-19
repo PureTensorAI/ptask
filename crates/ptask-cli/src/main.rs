@@ -4140,11 +4140,16 @@ fn bulk_manifest(db: &Db, expr: &ptask_core::filter::Expr) -> Result<Vec<ptask_c
         )?;
         let payload: serde_json::Value = serde_json::from_str(&payload)?;
         let ids: Vec<String> = serde_json::from_value(payload["task_uuids"].clone())?;
-        // A task deleted since the first run simply drops out.
-        Ok(ids
-            .iter()
-            .filter_map(|id| tasks::task_by_uuid(db, id).ok())
-            .collect())
+        // Only tasks still pending: one closed or deleted since the first
+        // run drops out instead of being flipped again. A database error
+        // propagates rather than reading as "deleted".
+        let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        Ok(
+            tasks::list_with_filter(db, None, Some("pending"), None, usize::MAX)?
+                .into_iter()
+                .filter(|t| wanted.contains(t.id.as_str()))
+                .collect(),
+        )
     };
     if check_replay(db, key, &check)?.is_some() {
         return load();

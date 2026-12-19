@@ -161,3 +161,23 @@ fn done_expected_deadline_advances_a_recurrence_once() {
     let deadline = pt.json(&["show", "PT-1"])["deadline"].to_string();
     assert!(deadline.contains("2099-01-02"), "{deadline}");
 }
+
+#[test]
+fn keyed_bulk_retry_does_not_reopen_the_fate_of_a_task_closed_elsewhere() {
+    let pt = Pt::new();
+    pt.ok(&["add", "--raw", "prereq"]);
+    pt.ok(&["add", "--raw", "blocked batchtag"]);
+    pt.ok(&["depend", "PT-2", "--on", "PT-1"]);
+    let bulk = [
+        "--idempotency-key",
+        "bulk2",
+        "bulk",
+        "search: batchtag",
+        "--done",
+    ];
+    assert!(!pt.run(&bulk).status.success(), "blocked task is a failure");
+    pt.ok(&["dismiss", "PT-2"]);
+    pt.ok(&["done", "PT-1"]);
+    pt.run(&bulk);
+    assert_eq!(pt.json(&["show", "PT-2"])["status"], "dismissed");
+}
