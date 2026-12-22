@@ -226,7 +226,9 @@ has open dependents (moving them onto closed work would unblock them) or
 unchecked criteria (a done task cannot owe them).
 `pt undo` of a merge reopens the duplicate and moves back what the merge
 carried, the criteria included; it refuses, changing nothing, when a
-dependency it would restore now closes a cycle. Honours `--idempotency-key`.
+dependency it would restore now closes a cycle. A second `pt undo` does not
+step from that reopen onto an older create: it refuses, changing nothing,
+rather than delete a task the merge never touched. Honours `--idempotency-key`.
 
 ### `pt dismiss <query> [-m | --note TEXT]`
 

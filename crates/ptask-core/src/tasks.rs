@@ -1664,6 +1664,10 @@ fn select_undo(tx: &rusqlite::Transaction<'_>, ctx: &EventCtx) -> Result<Option<
         rows.collect::<std::result::Result<_, _>>()?
     };
 
+    // Set once the walk steps over a close or dismissal that something later
+    // superseded: an operation already reversed (or changed). Older creates
+    // beyond it are not the caller's newest change any more.
+    let mut passed_reversed = false;
     for (id, task_uuid, event_type, payload) in candidates {
         let superseded: bool = tx.query_row(
             &format!(
@@ -1713,6 +1717,16 @@ fn select_undo(tx: &rusqlite::Transaction<'_>, ctx: &EventCtx) -> Result<Option<
                      changed since; nothing was undone"
                 )));
             }
+            let closes = event_type == "task.completed"
+                || (event_type == "task.updated"
+                    && serde_json::from_str::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|p| p.get("status").and_then(|s| s.as_str()).map(String::from))
+                        .as_deref()
+                        == Some("dismissed"));
+            if closes {
+                passed_reversed = true;
+            }
             continue;
         }
         let row: Option<(String, Option<String>, String)> = tx
@@ -1735,6 +1749,18 @@ fn select_undo(tx: &rusqlite::Transaction<'_>, ctx: &EventCtx) -> Result<Option<
                 UndoAction::ReopenDismissed
             }
             "task.created" => {
+                // The walk passed an operation this caller already reversed.
+                // Their next step back is not an older, unrelated create:
+                // refuse rather than delete a task that operation never
+                // touched (`pt merge`, `pt undo`, `pt undo` removed PT-4).
+                if passed_reversed {
+                    let handle = pt_id.clone().unwrap_or_else(|| task_uuid.clone());
+                    return Err(crate::Error::Other(format!(
+                        "your most recent undoable change was already undone, and the next \
+                         one back is creating {handle} \"{title}\"; nothing was undone \
+                         (`pt rm {handle}` if you want it gone)"
+                    )));
+                }
                 let related: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_links WHERE from_uuid=?1 OR to_uuid=?1)
                          OR EXISTS(SELECT 1 FROM tasks WHERE parent_uuid=?1)
@@ -5542,6 +5568,46 @@ mod tests {
             "chained undo deleted an older task"
         );
         assert!(task_exists(&db, &b.id));
+    }
+
+    #[test]
+    fn a_second_undo_after_undoing_a_merge_does_not_delete_an_unrelated_task() {
+        // Regression: add PT-1..4, PT-1 depends on PT-2, merge PT-1 into
+        // PT-3; the first undo reopens PT-1, and the second walked past that
+        // already-reversed dismissal onto PT-4's create and deleted it.
+        let (_dir, db) = fresh_db();
+        let me = ctx_as("shell", "cli");
+        let t1 = create(&db, NewTask::minimal("one"), &me).unwrap();
+        let t2 = create(&db, NewTask::minimal("two"), &me).unwrap();
+        let t3 = create(&db, NewTask::minimal("three"), &me).unwrap();
+        let t4 = create(&db, NewTask::minimal("four"), &me).unwrap();
+        add_dependency(&db, &t1.id, &t2.id, &me).unwrap();
+        crate::dupes::merge(&db, &t1.id, &t3.id, None, &me).unwrap();
+
+        let first = undo_last(&db, &me).unwrap();
+        assert_eq!(first.task_uuid, t1.id);
+        assert_eq!(first.action, UndoAction::ReopenDismissed);
+
+        assert!(undo_plan(&db, &me).is_err(), "a second undo was planned");
+        assert!(undo_last(&db, &me).is_err());
+        for t in [&t1, &t2, &t3, &t4] {
+            assert!(task_exists(&db, &t.id), "{} was deleted", t.title);
+        }
+    }
+
+    #[test]
+    fn undo_still_steps_back_over_a_reversed_close_to_an_older_close() {
+        let (_dir, db) = fresh_db();
+        let me = ctx_as("shell", "cli");
+        let a = create(&db, NewTask::minimal("A"), &me).unwrap();
+        let b = create(&db, NewTask::minimal("B"), &me).unwrap();
+        mark_done(&db, &a, &me).unwrap();
+        mark_done(&db, &b, &me).unwrap();
+        assert_eq!(undo_last(&db, &me).unwrap().task_uuid, b.id);
+        assert_eq!(undo_last(&db, &me).unwrap().task_uuid, a.id);
+        // Both closes are reversed; the creates behind them are not undone.
+        assert!(undo_last(&db, &me).is_err());
+        assert!(task_exists(&db, &a.id) && task_exists(&db, &b.id));
     }
 
     #[test]
