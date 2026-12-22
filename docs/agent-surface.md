@@ -213,7 +213,8 @@ adapter above.
 
 `pt export --git` writes `tasks.jsonl` / `task_links.jsonl` /
 `task_labels.jsonl` / `task_notes.jsonl` to `~/puretensor-tasks/export/` and commits in place —
-a greppable, diffable projection (the SQLite spine stays canonical).
+a greppable, diffable projection (the SQLite spine stays canonical). It commits
+nothing else in that repository, and leaves out any of the four that git ignores there.
 `ptask-export.timer` runs it nightly at 04:45 UTC.
 
 ## Outbound webhooks (specola)

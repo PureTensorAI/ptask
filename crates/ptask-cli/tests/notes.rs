@@ -228,26 +228,34 @@ fn remote_notes_round_trip_through_pt_serve() {
     assert_eq!(shown["detail"]["notes"].as_array().unwrap().len(), 2);
 }
 
-#[test]
-fn export_git_commits_only_the_export_files() {
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {:?}", o);
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// One task, and an existing git repository to export into.
+fn export_repo() -> (Pt, std::path::PathBuf) {
     let pt = Pt::new();
     pt.ok(&["add", "--raw", "alpha"]);
     let out = pt.dir.path().join("export");
     std::fs::create_dir_all(&out).unwrap();
-    let git = |args: &[&str]| {
-        let o = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&out)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "git {args:?}: {:?}", o);
-        String::from_utf8(o.stdout).unwrap()
-    };
-    git(&["init", "-q"]);
-    git(&["config", "user.name", "t"]);
-    git(&["config", "user.email", "t@example.invalid"]);
+    git(&out, &["init", "-q"]);
+    git(&out, &["config", "user.name", "t"]);
+    git(&out, &["config", "user.email", "t@example.invalid"]);
+    (pt, out)
+}
+
+#[test]
+fn export_git_commits_only_the_export_files() {
+    let (pt, out) = export_repo();
+    let git = |args: &[&str]| git(&out, args);
     std::fs::write(out.join("private.txt"), "private fixture\n").unwrap();
     std::fs::write(out.join("staged.txt"), "staged work\n").unwrap();
     git(&["add", "staged.txt"]);
@@ -257,6 +265,47 @@ fn export_git_commits_only_the_export_files() {
     assert!(tree.contains("tasks.jsonl"), "{tree}");
     assert!(!tree.contains("private.txt"), "{tree}");
     assert!(!tree.contains("staged.txt"), "{tree}");
-    // The operator's staged change is still staged, not swallowed.
-    assert!(git(&["diff", "--cached", "--name-only"]).contains("staged.txt"));
+    // The operator's staged change is still staged, not swallowed, and the
+    // untracked file was not staged for them.
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "staged.txt\n");
+    // With nothing new to record that staged file must not start a commit of
+    // unchanged export files, which git refuses with exit 1.
+    let head = git(&["rev-parse", "HEAD"]);
+    pt.ok(&["export", "--out", out.to_str().unwrap(), "--git"]);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "staged.txt\n");
+}
+
+#[test]
+fn export_git_leaves_out_the_files_git_ignores() {
+    let (pt, out) = export_repo();
+    let git = |args: &[&str]| git(&out, args);
+    let export = ["export", "--out", out.to_str().unwrap(), "--git"];
+    let files = |tree: &str| git(&["ls-tree", "-r", "--name-only", tree]);
+    std::fs::write(out.join("staged.txt"), "staged work\n").unwrap();
+    git(&["add", "staged.txt"]);
+
+    // All four ignored: no commit, least of all of the operator's own work.
+    let ignore = |rule: &str| std::fs::write(out.join(".git/info/exclude"), rule).unwrap();
+    ignore("*.jsonl\n");
+    assert!(pt.ok(&export).contains("git ignores tasks.jsonl"));
+    assert_eq!(git(&["rev-list", "--all", "--count"]), "0\n");
+
+    // One ignored: the other three are recorded, night after night.
+    ignore("task_notes.jsonl\n");
+    for title in ["bravo", "charlie"] {
+        pt.ok(&["add", "--raw", title]);
+        pt.ok(&export);
+        assert_eq!(
+            files("HEAD"),
+            "task_labels.jsonl\ntask_links.jsonl\ntasks.jsonl\n"
+        );
+        assert!(git(&["show", "HEAD:tasks.jsonl"]).contains(title));
+    }
+    // An ignored file the operator tracks all the same stays up to date.
+    git(&["add", "-f", "task_notes.jsonl"]);
+    pt.ok(&["note", "PT-1", "tracked on purpose"]);
+    pt.ok(&export);
+    assert!(git(&["show", "HEAD:task_notes.jsonl"]).contains("tracked on purpose"));
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "staged.txt\n");
 }

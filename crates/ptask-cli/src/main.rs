@@ -3470,12 +3470,39 @@ fn cmd_export(db: &Db, a: ExportArgs) -> Result<()> {
         }
         // Only the export's own files: the output directory may be an
         // existing repository with unrelated or already-staged content.
-        let files = [
+        let exported = [
             "tasks.jsonl",
             "task_links.jsonl",
             "task_labels.jsonl",
             "task_notes.jsonl",
         ];
+        // Of those, the ones git tracks or may track: naming a file that is
+        // untracked and ignored makes `git add` fail.
+        let mut list = vec![
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ];
+        list.extend_from_slice(&exported);
+        let listed = run_git_checked(&out, &list)?.stdout;
+        let listed = String::from_utf8_lossy(&listed);
+        let (files, ignored): (Vec<&str>, Vec<&str>) = exported
+            .iter()
+            .partition(|f| listed.lines().any(|l| l == **f));
+        if !ignored.is_empty() {
+            println!(
+                "{}",
+                ui::note(&format!(
+                    "not committed, git ignores {}",
+                    ignored.join(", ")
+                ))
+            );
+        }
+        if files.is_empty() {
+            return Ok(());
+        }
         let mut add = vec!["add", "--"];
         add.extend_from_slice(&files);
         run_git_checked(&out, &add)?;
@@ -3483,7 +3510,7 @@ fn cmd_export(db: &Db, a: ExportArgs) -> Result<()> {
             "pt export: {} tasks, {} links, {} labels, {} notes",
             nt, nl, nb, nn
         );
-        if git_has_staged_changes_in(&out, &files)? {
+        if git_has_staged_changes(&out, &files)? {
             let mut commit = vec!["commit", "-q", "-m", &msg, "--"];
             commit.extend_from_slice(&files);
             run_git_checked(&out, &commit)?;
@@ -3520,18 +3547,12 @@ fn run_git_checked(out: &std::path::Path, args: &[&str]) -> Result<std::process:
     );
 }
 
-#[cfg(test)]
-fn git_has_staged_changes(out: &std::path::Path) -> Result<bool> {
-    git_has_staged_changes_in(out, &[])
-}
-
-/// Staged changes limited to `paths` (the whole index when empty).
-fn git_has_staged_changes_in(out: &std::path::Path, paths: &[&str]) -> Result<bool> {
-    let mut args = vec!["diff", "--cached", "--quiet", "--exit-code"];
-    if !paths.is_empty() {
-        args.push("--");
-        args.extend_from_slice(paths);
-    }
+/// Whether any of `paths` has staged changes. Whatever else is staged is the
+/// operator's: counting it would start a commit of unchanged files, which
+/// git refuses.
+fn git_has_staged_changes(out: &std::path::Path, paths: &[&str]) -> Result<bool> {
+    let mut args = vec!["diff", "--cached", "--quiet", "--exit-code", "--"];
+    args.extend_from_slice(paths);
     let output = run_git(out, &args)?;
     match output.status.code() {
         Some(0) => Ok(false),
@@ -6104,11 +6125,17 @@ mod tests {
     fn export_git_distinguishes_no_change_from_staged_content() {
         let dir = tempfile::tempdir().unwrap();
         run_git_checked(dir.path(), &["init", "-q"]).unwrap();
-        assert!(!git_has_staged_changes(dir.path()).unwrap());
+        let files = ["tasks.jsonl"];
+        assert!(!git_has_staged_changes(dir.path(), &files).unwrap());
+
+        // Someone else's staged file is not a change to the export.
+        std::fs::write(dir.path().join("other.txt"), "x\n").unwrap();
+        run_git_checked(dir.path(), &["add", "-A"]).unwrap();
+        assert!(!git_has_staged_changes(dir.path(), &files).unwrap());
 
         std::fs::write(dir.path().join("tasks.jsonl"), "{}\n").unwrap();
         run_git_checked(dir.path(), &["add", "-A"]).unwrap();
-        assert!(git_has_staged_changes(dir.path()).unwrap());
+        assert!(git_has_staged_changes(dir.path(), &files).unwrap());
     }
 
     #[test]
