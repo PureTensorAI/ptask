@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import http.server
 import io
@@ -559,30 +560,42 @@ class DoneExpectedDeadlineProbeTests(unittest.TestCase):
         stub.chmod(0o755)
         return stub, log
 
+    @contextlib.contextmanager
+    def _sidecar(self, stub):
+        """A sidecar over `stub` that knows nothing about it yet; yields a
+        function that posts one pinned close and returns the status."""
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def close():
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port)
+            try:
+                connection.request(
+                    "POST", "/api/tasks/PT-3/done",
+                    body=json.dumps({"expected_deadline": "2099-01-01"}).encode(),
+                    headers={"Content-Type": "application/json"})
+                response = connection.getresponse()
+                response.read()
+                return response.status
+            finally:
+                connection.close()
+
+        try:
+            with mock.patch.object(server, "PT_BIN", str(stub)), \
+                    mock.patch.object(server, "_PT_DONE_EXPECTED_DEADLINE", None):
+                yield close
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+            httpd.server_close()
+
     def _close(self, has_flag):
         with tempfile.TemporaryDirectory() as tmp:
             stub, log = self._stub(tmp, has_flag)
-            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-            thread.start()
-            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port)
-            try:
-                with mock.patch.object(server, "PT_BIN", str(stub)), \
-                        mock.patch.object(server, "_PT_DONE_EXPECTED_DEADLINE", False):
-                    connection.request(
-                        "POST", "/api/tasks/PT-3/done",
-                        body=json.dumps({"expected_deadline": "2099-01-01"}).encode(),
-                        headers={"Content-Type": "application/json"})
-                    response = connection.getresponse()
-                    status = response.status
-                    response.read()
-                    cached = server._PT_DONE_EXPECTED_DEADLINE
-                return status, log.read_text(), cached
-            finally:
-                connection.close()
-                httpd.shutdown()
-                thread.join(timeout=2)
-                httpd.server_close()
+            with self._sidecar(stub) as close:
+                status = close()
+                return status, log.read_text(), server._PT_DONE_EXPECTED_DEADLINE
 
     def test_old_pt_without_the_flag_still_closes_and_is_not_cached(self):
         status, calls, cached = self._close(has_flag=False)
@@ -595,6 +608,52 @@ class DoneExpectedDeadlineProbeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("done --expected-deadline=2099-01-01 -- PT-3", calls)
         self.assertTrue(cached)
+
+    def test_a_pt_found_through_path_is_probed_each_time(self):
+        # `PTASK_BIN=pt` cannot be stat'ed, so there is nothing to cache for.
+        with tempfile.TemporaryDirectory() as tmp:
+            _, log = self._stub(tmp, has_flag=False)
+            path = tmp + os.pathsep + os.environ["PATH"]
+            with mock.patch.dict(os.environ, PATH=path), \
+                    mock.patch.object(server, "HOME", Path(tmp)), \
+                    self._sidecar("pt") as close:
+                self.assertEqual([close(), close()], [200, 200])
+            self.assertNotIn("--expected-deadline=", log.read_text())
+
+    def test_one_probe_serves_every_close_of_the_same_pt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub(tmp, has_flag=True)
+            with self._sidecar(stub) as close:
+                self.assertEqual([close(), close(), close()], [200, 200, 200])
+            self.assertEqual(log.read_text().count("done --help"), 1)
+
+    def test_a_rolled_back_pt_is_noticed_without_a_restart(self):
+        with tempfile.TemporaryDirectory() as new, tempfile.TemporaryDirectory() as old:
+            stub, log = self._stub(new, has_flag=True)
+            rolled_back, old_log = self._stub(old, has_flag=False)
+            with self._sidecar(stub) as close:
+                self.assertEqual(close(), 200)
+                os.replace(rolled_back, stub)
+                self.assertEqual(close(), 200)
+            self.assertIn("done --expected-deadline=2099-01-01 -- PT-3", log.read_text())
+            self.assertIn("done -- PT-3", old_log.read_text())
+
+    def test_a_failed_probe_does_not_drop_the_pin(self):
+        # Without the pin a stale click closed the next occurrence, with a 200.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub(tmp, has_flag=True)
+            script = stub.read_text().replace(
+                "#!/bin/sh\n",
+                f'#!/bin/sh\nif [ "$2" = --help ] && ! [ -e {tmp}/once ]; then\n'
+                f"  : > {tmp}/once; exit 1\nfi\n", 1)
+            stub.write_text(script)
+            with self._sidecar(stub) as close:
+                self.assertEqual(close(), 200)
+                self.assertIsNone(server._PT_DONE_EXPECTED_DEADLINE)
+                self.assertEqual(close(), 200)
+                self.assertIsNotNone(server._PT_DONE_EXPECTED_DEADLINE)
+            pinned = "done --expected-deadline=2099-01-01 -- PT-3"
+            self.assertEqual(log.read_text().count(pinned), 2)
 
 
 class TaskNoteTests(unittest.TestCase):
@@ -636,6 +695,30 @@ class TaskNoteTests(unittest.TestCase):
         self.assertEqual(status, 200)
         execute.assert_called_once_with(
             ["done", "--expected-deadline=2099-01-01", "--", "PT-3"])
+
+    def test_done_forwards_a_long_free_text_deadline(self):
+        # The cockpit echoes what is stored; a legacy row holds any text.
+        stored = "90 days after the evaluation period ends, or when the vendor confirms it"
+        with mock.patch.object(server, "pt_done_supports_expected_deadline",
+                               return_value=True):
+            status, _, execute = self._post(
+                "/api/tasks/PT-3/done", {"expected_deadline": stored})
+        self.assertEqual(status, 200)
+        execute.assert_called_once_with(
+            ["done", f"--expected-deadline={stored}", "--", "PT-3"])
+
+    def test_done_forwards_no_deadline_as_such(self):
+        with mock.patch.object(server, "pt_done_supports_expected_deadline",
+                               return_value=True):
+            _, _, execute = self._post("/api/tasks/PT-3/done", {"expected_deadline": ""})
+        execute.assert_called_once_with(["done", "--expected-deadline=", "--", "PT-3"])
+
+    def test_a_pt_that_hangs_is_reported_without_its_command_line(self):
+        hung = subprocess.TimeoutExpired(["pt", "done", "--note=private evidence"], 20)
+        with mock.patch.object(server.subprocess, "run", side_effect=hung):
+            ok, message = server.pt_exec(["done", "--", "PT-3"])
+        self.assertFalse(ok)
+        self.assertEqual(message, "pt did not answer within 20 s; the change may have landed")
 
     def test_done_expected_deadline_must_be_a_string(self):
         status, _, execute = self._post("/api/tasks/PT-3/done", {"expected_deadline": 5})

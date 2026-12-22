@@ -99,7 +99,7 @@ transaction.
 | GET | `/api/critical?limit=` | top pending tasks by severity, then score |
 | GET | `/api/timeline` | pending tasks with a deadline |
 | GET | `/api/heatmap` | priority × age-bucket matrix |
-| POST | `/api/tasks/<id>/done` | shells `pt done [--note=…] <id>`; optional `{"note"}` is the closure evidence (v0.23) |
+| POST | `/api/tasks/<id>/done` | shells `pt done [--note=…] [--expected-deadline=…] <id>`; optional `{"note"}` is the closure evidence (v0.23); optional `{"expected_deadline"}`, the deadline last seen (`""` = none), makes a retry safe: once a recurring task has moved on the answer is 422 and nothing changes (needs `pt` ≥ 3.58.8; an older `pt` closes without that check) |
 | POST | `/api/tasks/<id>/note` | `{"text"}` → shells `pt note <id> -- <text>` (v0.23) |
 | POST | `/api/tasks/<id>/snooze` `{days?}` | shells `pt snooze <id> "<days> days"` (v0.12) |
 | POST | `/api/tasks/<id>/dismiss` | shells `pt dismiss [--note=…] <id>` (v0.12; optional `{"note"}` reason, v0.23) |

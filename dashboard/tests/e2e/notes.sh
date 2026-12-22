@@ -25,6 +25,7 @@ export PTASK_DB="$workdir/tasks.db" PTASK_BIN="$PT"
 PTASK_ACTOR=e2e "$PT" add --raw -p critical "Rotate the backup key" >/dev/null   # PT-1
 PTASK_ACTOR=e2e "$PT" add --raw -p urgent "Rack fox-n2" >/dev/null              # PT-2
 PTASK_ACTOR=hal "$PT" note PT-2 "rails ordered; ETA Thursday" >/dev/null
+PTASK_ACTOR=e2e "$PT" add -p critical "Check the backups every day" --deadline 2099-01-01 >/dev/null  # PT-3
 
 # The production unit's actor (README: PTASK_ACTOR=dashboard).
 PTASK_ACTOR=dashboard PTASK_DASH_BIND="127.0.0.1:$port" \
@@ -54,5 +55,12 @@ notes = json.load(sys.stdin)["notes"]
 assert [(n["text"], n["actor"]) for n in notes] == [
     ("rails ordered; ETA Thursday", "hal"),
     ("racked; IPMI answers on the tailnet", "dashboard")], notes
+'
+# One close per click that was not refused, each for its own occurrence.
+"$PT" --json show PT-3 | python3 -c '
+import json, sys
+task = json.load(sys.stdin)
+assert task["deadline"] == "2099-01-03", task["deadline"]
+assert [n["text"] for n in task["notes"]] == ["restore drill: 3 of 3 files match"], task["notes"]
 '
 echo "notes e2e: ok"

@@ -178,7 +178,8 @@ enum Command {
     Flux(FluxArgs),
     /// Reverse your own most recent undoable mutation (done/dismiss/create).
     ///
-    /// done/dismiss → reopen (a merge is fully reversed); create → delete.
+    /// done/dismiss → reopen (a merge is fully reversed, or refused when a
+    /// dependency it would restore now closes a cycle); create → delete.
     /// Only the caller's own events
     /// ($PTASK_ACTOR) are candidates. Undoing a create deletes the task
     /// permanently, so it asks first and, without a TTY, refuses unless --yes.
@@ -346,7 +347,7 @@ struct SearchArgs {
     limit: usize,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 struct BulkArgs {
     /// Filter DSL selecting the tasks (same grammar as `pt list`).
     filter: String,
@@ -879,7 +880,8 @@ struct DoneArgs {
     lease: Option<String>,
     /// The deadline (occurrence) the caller saw. A recurring task whose
     /// deadline has since moved is refused instead of advancing a second
-    /// time; "" means the task had no deadline. One task only.
+    /// time. For an `every` rule the date is enough; "" means the task had
+    /// no deadline. One task only.
     #[arg(long = "expected-deadline")]
     expected_deadline: Option<String>,
 }
@@ -1121,6 +1123,12 @@ fn fingerprint_args(cmd: &Command) -> Result<String> {
         Command::Dismiss(a) if a.note.is_none() => {
             format!("Dismiss(DismissArgs {{ query: {:?} }})", a.query)
         }
+        // A dry run previews the command without the flag, so it checks a
+        // used key as that command. It never journals one itself.
+        Command::Bulk(a) if a.dry_run => fingerprint_args(&Command::Bulk(BulkArgs {
+            dry_run: false,
+            ..a.clone()
+        }))?,
         Command::Bulk(a) if a.note.is_none() => format!(
             "Bulk(BulkArgs {{ filter: {:?}, set_priority: {:?}, done: {:?}, dismiss: {:?}, dry_run: {:?} }})",
             a.filter, a.set_priority, a.done, a.dismiss, a.dry_run
@@ -1242,8 +1250,10 @@ fn replay_keyed(db: &Db, key: &str, cmd: &Command) -> Result<bool> {
         return Ok(false);
     };
     // The target as it resolves now; a deleted task (replayed rm) no longer
-    // does, and the event type alone decides.
+    // does, and the event type alone decides. A journaled fingerprint already
+    // binds the query, whose words may name another task by now.
     let target_uuid = match &target {
+        _ if event.command.is_some() => None,
         KeyTarget::Task(q) => tasks::resolve_for_lookup(db, q, true).ok().map(|t| t.id),
         KeyTarget::Goal(id) => ptask_core::goals::get(db, id).ok().map(|g| g.uuid),
         KeyTarget::Untargeted => None,
@@ -1276,7 +1286,7 @@ fn replay_keyed(db: &Db, key: &str, cmd: &Command) -> Result<bool> {
         }
         return Ok(true);
     }
-    let task = tasks::resolve_for_lookup(db, subject, true).ok();
+    let task = tasks::task_by_handle(db, subject).ok();
     let mut out = match &task {
         Some(t) => serde_json::to_value(t)?,
         None => serde_json::json!({ "id": subject }),
@@ -1956,7 +1966,7 @@ fn take_claimed_next(db: &Db, skip: &[String], lease_minutes: Option<i64>) -> Cl
         match ptask_core::event_log::get_by_uuid(db, key) {
             Ok(Some(event)) => {
                 return match event.task_uuid.as_deref() {
-                    Some(id) => match tasks::resolve_for_lookup(db, id, true) {
+                    Some(id) => match tasks::task_by_handle(db, id) {
                         Ok(t) => ClaimedNext::Task {
                             claim: claim_for_reply(db, id),
                             task: Box::new(t),
@@ -1984,6 +1994,23 @@ fn take_claimed_next(db: &Db, skip: &[String], lease_minutes: Option<i64>) -> Cl
 struct DoneTarget {
     query: String,
     task_uuid: std::result::Result<String, String>,
+    /// The deadline as stored when the query was resolved: the occurrence to
+    /// complete. A completed recurring task stays open, so the uuid alone let
+    /// a retry complete the next occurrence too. Absent from manifests
+    /// journaled before 3.58.14.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "recorded"
+    )]
+    deadline: Option<Option<String>>,
+}
+
+/// `null` is a recorded deadline ("it had none"); only a missing field is `None`.
+fn recorded<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 fn done_manifest(db: &Db, queries: &[String]) -> Result<Vec<DoneTarget>> {
@@ -2010,8 +2037,12 @@ fn done_manifest(db: &Db, queries: &[String]) -> Result<Vec<DoneTarget>> {
     }
     let mut targets = Vec::with_capacity(queries.len());
     for query in queries {
+        let mut deadline = None;
         let task_uuid = match tasks::resolve(db, query) {
-            Ok(task) => Ok(task.id),
+            Ok(task) => {
+                deadline = Some(task.deadline);
+                Ok(task.id)
+            }
             // A database fault says nothing about the task. Fail the run
             // without binding the key, so the retry resolves again instead of
             // replaying "connection pool: timed out" for good.
@@ -2023,6 +2054,7 @@ fn done_manifest(db: &Db, queries: &[String]) -> Result<Vec<DoneTarget>> {
         targets.push(DoneTarget {
             query: query.clone(),
             task_uuid,
+            deadline,
         });
     }
     if let Err(error) = record(
@@ -2040,6 +2072,23 @@ fn done_manifest(db: &Db, queries: &[String]) -> Result<Vec<DoneTarget>> {
         return Err(error.into());
     }
     Ok(targets)
+}
+
+/// The task a keyed close already completed or advanced. Errors when the key
+/// was used by another actor or for another command.
+fn closed_under_key(db: &Db, ctx: &ptask_core::event_log::EventCtx) -> Result<Option<String>> {
+    let Some(key) = ctx.event_uuid.as_deref() else {
+        return Ok(None);
+    };
+    let check = ptask_core::event_log::ReplayCheck {
+        actor: &ctx.actor,
+        task_uuid: None,
+        event_types: &["task.completed", "task.recurrence_advanced"],
+        command: ctx.command.as_ref(),
+    };
+    Ok(ptask_core::event_log::check_replay(db, key, &check)
+        .map_err(anyhow::Error::msg)?
+        .and_then(|event| event.task_uuid))
 }
 
 fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
@@ -2065,15 +2114,69 @@ fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
     let mut failed = 0usize;
     let mut skip = Vec::new();
     for (index, query) in a.queries.iter().enumerate() {
+        let target = manifest.as_ref().map(|targets| &targets[index]);
+        // A retry reports the task its key closed, before the query is
+        // resolved again: a closed task no longer matches its title words
+        // (another one may), and a deleted one matches nothing.
+        let keyed = match target.map(|t| &t.task_uuid) {
+            Some(Ok(uuid)) => Some(task_ctx(uuid)),
+            Some(Err(_)) => None,
+            None => Some(cli_ctx()),
+        };
+        if let Some(ctx) = &keyed
+            && let Some(id) = closed_under_key(db, ctx)?
+        {
+            let task = match tasks::task_by_uuid(db, &id) {
+                Ok(t) => Some(t),
+                // Deleted since: the journal alone says the close landed.
+                Err(ptask_core::Error::Sqlite(
+                    ptask_core::rusqlite::Error::QueryReturnedNoRows,
+                )) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let pt = task.as_ref().and_then(|t| t.pt_id.clone());
+            let title = task.map(|t| t.title).unwrap_or_default();
+            if !json_mode() {
+                println!(
+                    "{}",
+                    ui::outcome(
+                        ui::Status::Ok,
+                        "replayed",
+                        pt.as_deref().unwrap_or_else(|| short_id(&id)),
+                        &title,
+                        "idempotency key already applied"
+                    )
+                );
+            }
+            results.push(serde_json::json!({
+                "pt_id": pt.unwrap_or_default(), "task_uuid": id, "title": title,
+                "outcome": "replayed"
+            }));
+            skip.push(id);
+            continue;
+        }
         // One task's failure (blocked, not found) no longer abandons the
         // rest of the list half-applied; every failure is reported.
-        let resolved = match &manifest {
-            Some(targets) => match &targets[index].task_uuid {
-                // The manifest holds exact primary keys (possibly legacy
-                // non-UUID ones); never re-resolve them as a user query.
-                Ok(uuid) => tasks::task_by_uuid(db, uuid).map_err(|e| e.to_string()),
-                Err(error) => Err(error.clone()),
-            },
+        let resolved = match target {
+            Some(DoneTarget {
+                task_uuid: Ok(uuid),
+                deadline,
+                ..
+            }) => tasks::task_by_handle(db, uuid)
+                .map(|mut t| {
+                    // The occurrence the first run resolved, as stored (a
+                    // legacy value need not parse). The core refuses it under
+                    // the write transaction if it has moved.
+                    if let Some(seen) = deadline {
+                        t.deadline = seen.clone();
+                    }
+                    t
+                })
+                .map_err(|e| e.to_string()),
+            Some(DoneTarget {
+                task_uuid: Err(error),
+                ..
+            }) => Err(error.clone()),
             None => tasks::resolve(db, query).map_err(|e| e.to_string()),
         };
         let task = match resolved {
@@ -2096,26 +2199,6 @@ fn cmd_done(db: &Db, a: DoneArgs) -> Result<()> {
         };
         let ctx = if multi { task_ctx(&task.id) } else { cli_ctx() };
         let pt = task.pt_id.clone().unwrap_or_default();
-        if already_applied(db, &ctx)? {
-            if !json_mode() {
-                println!(
-                    "{}",
-                    ui::outcome(
-                        ui::Status::Ok,
-                        "replayed",
-                        &pt,
-                        &task.title,
-                        "idempotency key already applied"
-                    )
-                );
-            }
-            results.push(serde_json::json!({
-                "pt_id": pt, "task_uuid": task.id, "title": task.title,
-                "outcome": "replayed"
-            }));
-            skip.push(task.id.clone());
-            continue;
-        }
         let outcome = match tasks::mark_done_noted(db, &task, a.note.as_deref(), &ctx) {
             Ok(o) => o,
             Err(e) => {
@@ -2364,7 +2447,7 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
     if has_deadline {
         // Report what was stored (normalised), not the raw input; `--deadline
         // ''` clears too, so an empty date is never reported as set.
-        let stored = tasks::resolve_for_lookup(db, &task.id, true)?.deadline;
+        let stored = tasks::normalized_deadline(a.deadline.as_deref())?;
         parts.push(format!(
             "deadline {}",
             stored.as_deref().unwrap_or("cleared")
@@ -3388,12 +3471,39 @@ fn cmd_export(db: &Db, a: ExportArgs) -> Result<()> {
         }
         // Only the export's own files: the output directory may be an
         // existing repository with unrelated or already-staged content.
-        let files = [
+        let exported = [
             "tasks.jsonl",
             "task_links.jsonl",
             "task_labels.jsonl",
             "task_notes.jsonl",
         ];
+        // Of those, the ones git tracks or may track: naming a file that is
+        // untracked and ignored makes `git add` fail.
+        let mut list = vec![
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ];
+        list.extend_from_slice(&exported);
+        let listed = run_git_checked(&out, &list)?.stdout;
+        let listed = String::from_utf8_lossy(&listed);
+        let (files, ignored): (Vec<&str>, Vec<&str>) = exported
+            .iter()
+            .partition(|f| listed.lines().any(|l| l == **f));
+        if !ignored.is_empty() {
+            println!(
+                "{}",
+                ui::note(&format!(
+                    "not committed, git ignores {}",
+                    ignored.join(", ")
+                ))
+            );
+        }
+        if files.is_empty() {
+            return Ok(());
+        }
         let mut add = vec!["add", "--"];
         add.extend_from_slice(&files);
         run_git_checked(&out, &add)?;
@@ -3401,7 +3511,7 @@ fn cmd_export(db: &Db, a: ExportArgs) -> Result<()> {
             "pt export: {} tasks, {} links, {} labels, {} notes",
             nt, nl, nb, nn
         );
-        if git_has_staged_changes_in(&out, &files)? {
+        if git_has_staged_changes(&out, &files)? {
             let mut commit = vec!["commit", "-q", "-m", &msg, "--"];
             commit.extend_from_slice(&files);
             run_git_checked(&out, &commit)?;
@@ -3438,18 +3548,12 @@ fn run_git_checked(out: &std::path::Path, args: &[&str]) -> Result<std::process:
     );
 }
 
-#[cfg(test)]
-fn git_has_staged_changes(out: &std::path::Path) -> Result<bool> {
-    git_has_staged_changes_in(out, &[])
-}
-
-/// Staged changes limited to `paths` (the whole index when empty).
-fn git_has_staged_changes_in(out: &std::path::Path, paths: &[&str]) -> Result<bool> {
-    let mut args = vec!["diff", "--cached", "--quiet", "--exit-code"];
-    if !paths.is_empty() {
-        args.push("--");
-        args.extend_from_slice(paths);
-    }
+/// Whether any of `paths` has staged changes. Whatever else is staged is the
+/// operator's: counting it would start a commit of unchanged files, which
+/// git refuses.
+fn git_has_staged_changes(out: &std::path::Path, paths: &[&str]) -> Result<bool> {
+    let mut args = vec!["diff", "--cached", "--quiet", "--exit-code", "--"];
+    args.extend_from_slice(paths);
     let output = run_git(out, &args)?;
     match output.status.code() {
         Some(0) => Ok(false),
@@ -4117,12 +4221,31 @@ fn cmd_search(db: &Db, a: SearchArgs) -> Result<()> {
     })
 }
 
+/// What a keyed bulk retry replays besides the tasks it still has to do.
+struct BulkReplay {
+    /// How many tasks the first run selected.
+    selected: usize,
+    /// Those still open whose selected occurrence is gone: left alone.
+    moved: Vec<ptask_core::Task>,
+}
+
+fn recurring_ids(db: &Db) -> Result<std::collections::HashSet<String>> {
+    let recurring = ptask_core::filter::Expr::Recurring;
+    let open = tasks::list_with_filter(db, Some(&recurring), Some("pending"), None, usize::MAX)?;
+    Ok(open.into_iter().map(|t| t.id).collect())
+}
+
 /// The tasks a keyed bulk command selected, fixed at first run. A retry under
 /// the same key replays this selection instead of re-evaluating the filter,
-/// so tasks that match only later are never touched. The key is bound to the
-/// command fingerprint (filter and action) and actor by `check_replay`; an
-/// empty selection is journaled too.
-fn bulk_manifest(db: &Db, expr: &ptask_core::filter::Expr) -> Result<Vec<ptask_core::Task>> {
+/// so tasks that match only later are never touched, and gets what is left to
+/// do. The key is bound to the command fingerprint (filter and action) and
+/// actor by `check_replay`; an empty selection is journaled too. A dry run
+/// reads what a used key will replay but never binds one.
+fn bulk_manifest(
+    db: &Db,
+    expr: &ptask_core::filter::Expr,
+    a: &BulkArgs,
+) -> Result<(Vec<ptask_core::Task>, Option<BulkReplay>)> {
     use ptask_core::event_log::{ReplayCheck, check_replay, record};
     let ctx = cli_ctx();
     let key = ctx.event_uuid.as_deref().expect("keyed bulk");
@@ -4132,7 +4255,7 @@ fn bulk_manifest(db: &Db, expr: &ptask_core::filter::Expr) -> Result<Vec<ptask_c
         event_types: &["command.bulk_manifest"],
         command: ctx.command.as_ref(),
     };
-    let load = || -> Result<Vec<ptask_core::Task>> {
+    let load = || -> Result<(Vec<ptask_core::Task>, Option<BulkReplay>)> {
         let payload: String = db.get()?.query_row(
             "SELECT payload FROM pt_event_log WHERE uuid = ?1",
             [key],
@@ -4140,37 +4263,61 @@ fn bulk_manifest(db: &Db, expr: &ptask_core::filter::Expr) -> Result<Vec<ptask_c
         )?;
         let payload: serde_json::Value = serde_json::from_str(&payload)?;
         let ids: Vec<String> = serde_json::from_value(payload["task_uuids"].clone())?;
+        // Recurring tasks of a `--done` only; absent from manifests
+        // journaled before 3.58.14.
+        let occurrences: std::collections::HashMap<String, Option<String>> =
+            serde_json::from_value::<Option<_>>(payload["occurrences"].clone())?
+                .unwrap_or_default();
         // Only tasks still pending: one closed or deleted since the first
-        // run drops out instead of being flipped again. A database error
-        // propagates rather than reading as "deleted".
+        // run drops out instead of being flipped again. So does a recurring
+        // one whose selected occurrence was completed or moved, which stays
+        // pending with another deadline, and a task this key already
+        // handled. A database error propagates rather than reading as
+        // "deleted".
         let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        Ok(
-            tasks::list_with_filter(db, None, Some("pending"), None, usize::MAX)?
-                .into_iter()
-                .filter(|t| wanted.contains(t.id.as_str()))
-                .collect(),
-        )
+        let recurring = recurring_ids(db)?;
+        let (mut left, mut moved) = (Vec::new(), Vec::new());
+        for t in tasks::list_with_filter(db, None, Some("pending"), None, usize::MAX)? {
+            if !wanted.contains(t.id.as_str()) || already_applied(db, &task_ctx(&t.id))? {
+                continue;
+            }
+            let same = !recurring.contains(&t.id)
+                || occurrences
+                    .get(&t.id)
+                    .is_none_or(|d| tasks::same_occurrence(d.as_deref(), t.deadline.as_deref()));
+            if same { left.push(t) } else { moved.push(t) }
+        }
+        let selected = ids.len();
+        Ok((left, Some(BulkReplay { selected, moved })))
     };
     if check_replay(db, key, &check)?.is_some() {
         return load();
     }
     let matches = tasks::list_with_filter(db, Some(expr), Some("pending"), None, usize::MAX)?;
+    if a.dry_run {
+        return Ok((matches, None));
+    }
     let ids: Vec<&str> = matches.iter().map(|t| t.id.as_str()).collect();
-    if let Err(error) = record(
-        db,
-        key,
-        None,
-        "command.bulk_manifest",
-        &serde_json::json!({"task_uuids": ids}),
-        &ctx,
-    ) {
+    let mut payload = serde_json::json!({"task_uuids": ids});
+    if a.done {
+        // A completed recurring task stays pending, so its id alone would
+        // let a retry complete the next occurrence too.
+        let recurring = recurring_ids(db)?;
+        let occurrences: std::collections::BTreeMap<&str, Option<&str>> = matches
+            .iter()
+            .filter(|t| recurring.contains(&t.id))
+            .map(|t| (t.id.as_str(), t.deadline.as_deref()))
+            .collect();
+        payload["occurrences"] = serde_json::json!(occurrences);
+    }
+    if let Err(error) = record(db, key, None, "command.bulk_manifest", &payload, &ctx) {
         // A concurrent invocation may have bound this key first.
         if check_replay(db, key, &check)?.is_some() {
             return load();
         }
         return Err(error.into());
     }
-    Ok(matches)
+    Ok((matches, None))
 }
 
 fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
@@ -4192,13 +4339,14 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
     } else {
         anyhow::bail!("bulk needs one of --set-priority / --done / --dismiss");
     };
-    let matches = if cli_idempotency_key().is_some() && !a.dry_run {
-        bulk_manifest(db, &expr)?
+    let (matches, replay) = if cli_idempotency_key().is_some() {
+        bulk_manifest(db, &expr, &a)?
     } else {
-        tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?
+        let live = tasks::list_with_filter(db, Some(&expr), Some("pending"), None, usize::MAX)?;
+        (live, None)
     };
     let report = |failures: &[(String, String)]| {
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "filter": a.filter,
             "action": action,
             "dry_run": a.dry_run,
@@ -4207,17 +4355,55 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
                 .iter()
                 .map(|(pt, e)| serde_json::json!({ "task": pt, "error": e }))
                 .collect::<Vec<_>>(),
-        })
+        });
+        if let Some(r) = &replay {
+            report["outcome"] = serde_json::json!("replayed");
+            report["selected"] = serde_json::json!(r.selected);
+            report["moved"] = serde_json::json!(r.moved);
+        }
+        report
     };
-    if matches.is_empty() {
-        return emit(&report(&[]), || {
+    if !json_mode() {
+        for t in replay.iter().flat_map(|r| &r.moved) {
+            let due = t.deadline.as_deref().unwrap_or("(none)");
+            let pt = t.pt_id.as_deref().unwrap_or("-");
+            let why = format!("not the occurrence selected; now due {due}");
             println!(
                 "{}",
-                ui::empty(&format!("bulk: no tasks match {:?}", a.filter))
-            )
+                ui::outcome(ui::Status::Mute, "left alone", pt, &t.title, &why)
+            );
+        }
+    }
+    if matches.is_empty() {
+        // The first run may have died, or failed, between its last write and
+        // the rescore.
+        if !a.dry_run
+            && replay.as_ref().is_some_and(|r| r.selected > 0)
+            && let Err(e) = ptask_core::scoring::run_once(db, false)
+        {
+            eprintln!("{}", ui::note(&format!("rescore failed: {e}")));
+        }
+        return emit(&report(&[]), || {
+            let none = match &replay {
+                Some(r) => format!(
+                    "bulk: replayed, nothing left to do of the {} task(s) first matched by {:?}; \
+                     use a fresh key for newer matches",
+                    r.selected, a.filter
+                ),
+                None => format!("bulk: no tasks match {:?}", a.filter),
+            };
+            println!("{}", ui::empty(&none))
         });
     }
     if !json_mode() {
+        let count = match &replay {
+            Some(r) => format!(
+                "replay: {} left of the {} first matched by",
+                matches.len(),
+                r.selected
+            ),
+            None => format!("{} match", matches.len()),
+        };
         print_lines(ui::headline(
             "ptask · bulk",
             Some(if a.dry_run {
@@ -4225,7 +4411,7 @@ fn cmd_bulk(db: &Db, a: BulkArgs) -> Result<()> {
             } else {
                 ("apply", ui::Ink::Magenta)
             }),
-            &format!("{} match {:?} · action: {action}", matches.len(), a.filter),
+            &format!("{count} {:?} · action: {action}", a.filter),
         ));
         print_lines(ui::task_table(&matches, false, false, false));
     }
@@ -4451,7 +4637,7 @@ fn cmd_review(db: &Db, a: ReviewArgs) -> Result<()> {
             // A refused action (e.g. done on a blocked task) is reported and
             // the sweep continues; it used to end the whole session.
             "d" => {
-                let done = tasks::resolve_for_lookup(db, uuid, true)
+                let done = tasks::task_by_handle(db, uuid)
                     .and_then(|t| tasks::mark_done(db, &t, &task_ctx(uuid)));
                 match done {
                     Ok(tasks::DoneOutcome::Completed) => {
@@ -5940,11 +6126,17 @@ mod tests {
     fn export_git_distinguishes_no_change_from_staged_content() {
         let dir = tempfile::tempdir().unwrap();
         run_git_checked(dir.path(), &["init", "-q"]).unwrap();
-        assert!(!git_has_staged_changes(dir.path()).unwrap());
+        let files = ["tasks.jsonl"];
+        assert!(!git_has_staged_changes(dir.path(), &files).unwrap());
+
+        // Someone else's staged file is not a change to the export.
+        std::fs::write(dir.path().join("other.txt"), "x\n").unwrap();
+        run_git_checked(dir.path(), &["add", "-A"]).unwrap();
+        assert!(!git_has_staged_changes(dir.path(), &files).unwrap());
 
         std::fs::write(dir.path().join("tasks.jsonl"), "{}\n").unwrap();
         run_git_checked(dir.path(), &["add", "-A"]).unwrap();
-        assert!(git_has_staged_changes(dir.path()).unwrap());
+        assert!(git_has_staged_changes(dir.path(), &files).unwrap());
     }
 
     #[test]

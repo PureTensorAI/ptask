@@ -48,7 +48,7 @@ network.
 | `-v`, `--verbose` | show description + UUID |
 | `[filter]` positional | DSL — see [dsl.md](dsl.md) |
 
-### `pt done <query> [...] [-m | --note TEXT] [--claim-next] [--lease D]`
+### `pt done <query> [...] [-m | --note TEXT] [--claim-next] [--lease D] [--expected-deadline D]`
 
 Mark done by `PT-N`, bare integer `42`, or title substring. `--note` journals
 closure evidence (what was done, how it was verified) inside the completion
@@ -71,6 +71,13 @@ still reports those closes; `claimed_next` carries the error and the command
 succeeds. It claims only when every requested close succeeded. `--lease`
 requires `--claim-next`. A keyed `done --claim-next` is a different command
 from a keyed plain `done` under the same key.
+
+`--expected-deadline` (v3.58.8) names the occurrence you saw: the task's
+deadline as you last read it (`""` = it had none; for an `every` rule the date
+is enough). If a recurring task has moved on since, the close is refused
+(exit 1) and nothing changes. One task only. An `every!` rule counts from the
+completion and can be due at the same time again: there only
+`--idempotency-key` makes a repeat safe.
 
 ### `pt note <query> <text…>` (alias `annotate`, v3.43.0)
 
@@ -218,7 +225,8 @@ but not dismissed, and a done target is refused when the duplicate still
 has open dependents (moving them onto closed work would unblock them) or
 unchecked criteria (a done task cannot owe them).
 `pt undo` of a merge reopens the duplicate and moves back what the merge
-carried, the criteria included. Honours `--idempotency-key`.
+carried, the criteria included; it refuses, changing nothing, when a
+dependency it would restore now closes a cycle. Honours `--idempotency-key`.
 
 ### `pt dismiss <query> [-m | --note TEXT]`
 
@@ -337,7 +345,7 @@ HTTP MCP mounts at /mcp in `pt serve` (hal token only) — docs/agent-surface.md
 | `pt depend <query> --on <target> [--clear]` | dependency edges in `task_links`; `pt next` hides tasks with unmet deps; **`pt done` refuses (exit non-zero, names the open blockers) while any prerequisite is still open** — dismissed prerequisites count as satisfied; `pt start` / claim are not gated (only closing is); no `--on` shows current edges |
 | `pt review [--stale-days N]` | interactive sweep of stale tasks (TTY: k/d/x/s/q; non-TTY prints the list) |
 | `pt search <query…> [-n N]` | FTS5 full-text over titles + descriptions; free text: every word must match, punctuation and AND/OR/NOT are literal (`follow-up`, `c++`, `PT-2201` just work), a trailing `*` matches a prefix |
-| `pt bulk '<filter>' --set-priority P \| --done \| --dismiss [-m NOTE] [--dry-run]` | one action across every DSL match; `--note` journals the same note with each completion or dismissal |
+| `pt bulk '<filter>' --set-priority P \| --done \| --dismiss [-m NOTE] [--dry-run]` | one action across every DSL match; `--note` journals the same note with each completion or dismissal. With `--idempotency-key` the first run fixes the selection, an empty one too: a retry finishes what is left of it (tasks still open and, for `--done`, recurring ones still on the selected occurrence) even where the filter no longer matches, and never touches later matches, so give every scheduled run its own key. A recurring task whose occurrence moved is named and left alone (`moved` in `--json`). `--dry-run` with a used key previews that |
 | `pt done <q1> <q2> …` | done now accepts multiple tasks |
 
 Globals (v2.0.0): `--json` on task-facing verbs emits machine-readable
@@ -369,7 +377,7 @@ not-yet-retired consumers).
 | Verb | Use |
 |---|---|
 | `pt log <query> [-n N]` | attributed event history for a task: when, who (actor), via which surface, what |
-| `pt undo [--yes]` | reverse **your own** most recent eligible mutation (the caller's actor, `$PTASK_ACTOR`, default `shell`, through the CLI/TUI surface: a task a `pt mcp` server added under your actor is not yours) within your last 50 task events (done/dismiss → reopen, a merge fully reversed, create → delete); a later event on that task by anyone protects it, including claims, promotions, edits and prior reversals. Acceptance-criteria journal events (`task.criterion_*`, `task.criteria_reset`) and `task.noted` are transparent: they are not undo targets and they do not count as a later change, so `pt add --ac` still undoes the create, a criteria edit after your close does not let undo skip that close, and a note never shadows the close it follows. A created task that another task depends on or is depended on by, that parents another task, or that an approval references, is never deleted: when your most recent undoable change is such a create, undo refuses and names it rather than reaching further back. Undoing a create deletes the task permanently, so it names the PT-N and title and asks first; without a TTY (or with `--json`) it refuses unless `--yes`. Selection and reversal are atomic (a plan confirmed at the prompt is re-checked before anything changes); the reversal is itself attributed. |
+| `pt undo [--yes]` | reverse **your own** most recent eligible mutation (the caller's actor, `$PTASK_ACTOR`, default `shell`, through the CLI/TUI surface: a task a `pt mcp` server added under your actor is not yours) within your last 50 task events (done/dismiss → reopen; a merge fully reversed, or refused when a dependency it would restore now closes a cycle; create → delete); a later event on that task by anyone protects it, including claims, promotions, edits and prior reversals. Acceptance-criteria journal events (`task.criterion_*`, `task.criteria_reset`) and `task.noted` are transparent: they are not undo targets and they do not count as a later change, so `pt add --ac` still undoes the create, a criteria edit after your close does not let undo skip that close, and a note never shadows the close it follows. A created task that another task depends on or is depended on by, that parents another task, or that an approval references, is never deleted: when your most recent undoable change is such a create, undo refuses and names it rather than reaching further back. Undoing a create deletes the task permanently, so it names the PT-N and title and asks first; without a TTY (or with `--json`) it refuses unless `--yes`. Selection and reversal are atomic (a plan confirmed at the prompt is re-checked before anything changes); the reversal is itself attributed. |
 | `pt token create <client_id> [--scope read\|capture\|write\|admin]` | mint a named scoped API token (plain value shown ONCE; only the sha256 is stored) |
 | `pt token list` | client, scope, active/revoked, created/last-used |
 | `pt token revoke <client_id>` | revoke all active tokens for a client |

@@ -120,7 +120,7 @@ complete -c pt -n "__fish_pt_using_subcommand list" -l no-color -d 'Plain output
 complete -c pt -n "__fish_pt_using_subcommand list" -s h -l help -d 'Print help'
 complete -c pt -n "__fish_pt_using_subcommand done" -s m -l note -d 'Closure evidence journaled with the completion (what was done, how it was verified). With several tasks, each gets the same note' -r
 complete -c pt -n "__fish_pt_using_subcommand done" -l lease -d 'Lease for `--claim-next` (`30m`, `2h`, `1d`; max 1d). Without one the claim never expires on its own' -r
-complete -c pt -n "__fish_pt_using_subcommand done" -l expected-deadline -d 'The deadline (occurrence) the caller saw. A recurring task whose deadline has since moved is refused instead of advancing a second time; "" means the task had no deadline. One task only' -r
+complete -c pt -n "__fish_pt_using_subcommand done" -l expected-deadline -d 'The deadline (occurrence) the caller saw. A recurring task whose deadline has since moved is refused instead of advancing a second time. For an `every` rule the date is enough; "" means the task had no deadline. One task only' -r
 complete -c pt -n "__fish_pt_using_subcommand done" -l db -d 'Override the SQLite path (default: $PTASK_DB or ~/puretensor-tasks/tasks.db)' -r
 complete -c pt -n "__fish_pt_using_subcommand done" -l idempotency-key -d 'Idempotency key recorded with the mutation\'s event — a retried command with the same key returns ok without re-applying' -r
 complete -c pt -n "__fish_pt_using_subcommand done" -l color -d 'Colour: auto (TTY only; honours NO_COLOR and PT_COLOR=always|never), always, or never' -r -f -a "auto\t''

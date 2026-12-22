@@ -70,7 +70,8 @@ commit; a scoring failure does not roll back a successful edit.
   make a retry or a duplicate safe: if the task has moved on, the call errors
   and nothing changes, instead of completing the next occurrence too. The
   dashboard's `POST /api/tasks/{id}/done` takes the same optional
-  `{"expected_deadline": …}` body, and `/sync` `task_done` the same arg.
+  `{"expected_deadline": …}` body (422 when the task has moved on), and
+  `/sync` `task_done` the same arg.
   Completing an already-done task is an error.
 - **task_note** (v3.43.0) — append a note: findings, partial progress, a
   handover. Append-only, attributed to the caller (actor + `source=mcp`);
@@ -139,7 +140,7 @@ commit; a scoring failure does not roll back a successful edit.
   `sync_status` entry; the git webhook lists it under `errors`;
   `POST /capture/resolve` answers 200 and simply leaves the blocked task
   open (it is missing from `closed` and `pt_ids`; the refusal is only in the
-  server log); the cockpit sidecar relays `pt done`'s refusal with HTTP 500;
+  server log); the cockpit sidecar relays `pt done`'s refusal with HTTP 409;
   MCP answers with a JSON-RPC invalid-params error. Chains (`3 on 2 on 1`) enforce strict order; fan-out (`2 on 1`,
   `3 on 1`) lets 2 and 3 close in any order once 1 is done. A dismissed
   prerequisite counts as satisfied. `task_show` returns `blocked_by`.
@@ -212,7 +213,8 @@ adapter above.
 
 `pt export --git` writes `tasks.jsonl` / `task_links.jsonl` /
 `task_labels.jsonl` / `task_notes.jsonl` to `~/puretensor-tasks/export/` and commits in place —
-a greppable, diffable projection (the SQLite spine stays canonical).
+a greppable, diffable projection (the SQLite spine stays canonical). It commits
+nothing else in that repository, and leaves out any of the four that git ignores there.
 `ptask-export.timer` runs it nightly at 04:45 UTC.
 
 ## Outbound webhooks (specola)

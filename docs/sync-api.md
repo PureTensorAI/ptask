@@ -315,6 +315,7 @@ approval taps get 403.
 {"data": "ptdone:<task-uuid>", "callback_id": "<telegram callback id>"}
 ```
 
+`PT-N` is accepted in place of the uuid; a bare number or a title is not.
 Verbs: `ptdone` | `ptsnooze` (3 days) | `ptdismiss`. Idempotent per
 `callback_id` (journal uuid `tg-cb:<id>`); duplicate taps return
 `{"ok":true,"duplicate":true}`. Forwarded actions land in the journal as

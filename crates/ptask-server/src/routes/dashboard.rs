@@ -949,7 +949,7 @@ fn api_notes_blocking(state: AppState, headers: HeaderMap, id: String, q: NotesQ
 
 #[allow(clippy::result_large_err)]
 fn resolve_task(state: &AppState, id: &str) -> Result<ptask_core::tasks::Task, Response> {
-    ptask_core::tasks::resolve_for_lookup(&state.db, id, true)
+    ptask_core::tasks::task_by_handle(&state.db, id)
         .map_err(|_| jerr(StatusCode::NOT_FOUND, "task not found"))
 }
 
@@ -1032,7 +1032,7 @@ fn act_done_blocking(
     };
     let task = match ptask_core::tasks::expect_deadline(task, body.expected_deadline.as_deref()) {
         Ok(t) => t,
-        Err(e) => return jerr(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => return jerr(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
     };
     match ptask_core::tasks::mark_done_noted(&state.db, &task, body.note.as_deref(), &dash_ctx()) {
         Ok(ptask_core::tasks::DoneOutcome::Completed) => {

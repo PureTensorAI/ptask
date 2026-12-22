@@ -546,6 +546,36 @@ fn task_by_uuid_in(conn: &rusqlite::Connection, uuid: &str) -> Result<Task> {
     )?)
 }
 
+/// The task a machine names: a journaled id, a Telegram button, a cockpit
+/// request. The id is matched as stored before anything else, because a
+/// legacy store may hold non-UUID keys: read as a user's query, `1` is PT-1,
+/// another task. `PT-N` works too; a bare number or a title never does.
+pub fn task_by_handle(db: &Db, handle: &str) -> Result<Task> {
+    match task_by_uuid(db, handle) {
+        Err(crate::Error::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {}
+        found => return found,
+    }
+    let handle = handle.trim();
+    let pt_id = handle
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("PT-"));
+    if pt_id || is_uuid(handle) {
+        return resolve_for_lookup(db, handle, true);
+    }
+    Err(crate::Error::Other(format!(
+        "no task with id {}",
+        crate::text::one_line(handle)
+    )))
+}
+
+fn is_uuid(q: &str) -> bool {
+    q.len() == 36
+        && q.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
     let conn = db.get()?;
     let q = query.trim();
@@ -553,14 +583,9 @@ fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
         return Err(crate::Error::Other("empty task query".into()));
     }
 
-    // Exact task uuid (the /tg/callback + machine-caller path — a uuid must
-    // never fall through to title-substring matching).
-    if q.len() == 36
-        && q.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-    {
+    // Exact task uuid: it must never fall through to title-substring
+    // matching.
+    if is_uuid(q) {
         let row = task_by_uuid_in(&conn, &q.to_ascii_lowercase());
         return match row {
             Ok(t) => Ok(t),
@@ -737,29 +762,6 @@ pub fn mark_done_noted(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = iso_now();
 
-    // Dependency gate: a task with open `depends_on` prerequisites cannot
-    // close, from any surface. Checked inside the write transaction so a
-    // blocker cannot be reopened between the check and the flip. Done and
-    // dismissed prerequisites both count as satisfied — a dismissed
-    // predecessor must not lock its successors forever.
-    let blockers = open_blockers_tx(&tx, &task.id)?;
-    if !blockers.is_empty() {
-        let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
-        return Err(crate::Error::Blocked(format!(
-            "{handle} is blocked by open task(s): {} — complete or dismiss them first, or drop the edge with `pt depend {handle} --on <PT-ID> --clear`",
-            blockers.join(", ")
-        )));
-    }
-    // Definition-of-done gate: a task given acceptance criteria closes only
-    // when every one is checked (tasks without criteria are unaffected).
-    // Read under the same write lock, so a criterion unchecked between the
-    // read and the flip cannot slip through.
-    let open = crate::criteria::unchecked_in_conn(&tx, &task.id)?;
-    if !open.is_empty() {
-        let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
-        return Err(crate::criteria::blocked_error(&handle, &open));
-    }
-
     // Look up the recurrence rule, if any.
     let rec_row: Option<RecurrenceRow> = tx
         .query_row(
@@ -784,6 +786,48 @@ pub fn mark_done_noted(
             other => Err(other),
         })?;
 
+    // The caller completes the occurrence it saw. If the deadline moved
+    // since (another completion advanced it, or an edit), advancing again
+    // would silently skip an occurrence: refuse and change nothing. This
+    // comes before the gates below: an advance resets the criteria, so a
+    // stale caller was told to check the next occurrence's.
+    if let Some(row) = &rec_row
+        && !matches!(row.status.as_str(), "done" | "dismissed")
+        && !same_occurrence(task.deadline.as_deref(), row.deadline.as_deref())
+        && !(row.mode == "fixed" && is_due_on(row.deadline.as_deref(), task.deadline.as_deref()))
+    {
+        let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
+        // dashboard/server.py (PT_STALE_MARKER) matches this text.
+        return Err(crate::Error::Other(format!(
+            "{handle} changed since it was read: the occurrence is now due {} \
+             (already completed or edited); nothing was advanced",
+            row.deadline.as_deref().unwrap_or("(none)")
+        )));
+    }
+
+    // Dependency gate: a task with open `depends_on` prerequisites cannot
+    // close, from any surface. Checked inside the write transaction so a
+    // blocker cannot be reopened between the check and the flip. Done and
+    // dismissed prerequisites both count as satisfied — a dismissed
+    // predecessor must not lock its successors forever.
+    let blockers = open_blockers_tx(&tx, &task.id)?;
+    if !blockers.is_empty() {
+        let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
+        return Err(crate::Error::Blocked(format!(
+            "{handle} is blocked by open task(s): {} — complete or dismiss them first, or drop the edge with `pt depend {handle} --on <PT-ID> --clear`",
+            blockers.join(", ")
+        )));
+    }
+    // Definition-of-done gate: a task given acceptance criteria closes only
+    // when every one is checked (tasks without criteria are unaffected).
+    // Read under the same write lock, so a criterion unchecked between the
+    // read and the flip cannot slip through.
+    let open = crate::criteria::unchecked_in_conn(&tx, &task.id)?;
+    if !open.is_empty() {
+        let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
+        return Err(crate::criteria::blocked_error(&handle, &open));
+    }
+
     // Set when a recurring task's series has no next occurrence: this
     // completion closes it for good.
     let mut series_ended = false;
@@ -801,27 +845,6 @@ pub fn mark_done_noted(
             return Err(crate::Error::Other(
                 "recurring task is terminal; reopen it before completing an occurrence".into(),
             ));
-        }
-        // The caller completes the occurrence it saw. If the deadline moved
-        // since (another completion advanced it, or an edit), advancing again
-        // would silently skip an occurrence: refuse and change nothing.
-        // Compare normalised forms: rows written before deadlines were
-        // normalised must still match the value a client echoes back.
-        let same_occurrence = match (task.deadline.as_deref(), current_deadline.as_deref()) {
-            (None, None) => true,
-            (Some(a), Some(b)) => match (normalize_when(a), normalize_when(b)) {
-                (Ok(x), Ok(y)) => x == y,
-                _ => a == b,
-            },
-            _ => false,
-        };
-        if !same_occurrence {
-            let handle = task.pt_id.clone().unwrap_or_else(|| task.id.clone());
-            return Err(crate::Error::Other(format!(
-                "{handle} changed since it was read: the occurrence is now due {} \
-                 (already completed or edited); nothing was advanced",
-                current_deadline.as_deref().unwrap_or("(none)")
-            )));
         }
         let rec = crate::recurrence::parse(&original)
             .map_err(|e| crate::Error::Other(format!("re-parse recurrence: {}", e)))?;
@@ -1001,14 +1024,52 @@ pub fn mark_done_noted(
 /// at request time (/sync, MCP, the dashboard) passes the deadline its
 /// client last saw, and [`mark_done`] then refuses if the task has moved on.
 /// `None` leaves the snapshot as read; `""` means "it had no deadline".
+///
+/// The stored value echoed back is matched as text, never parsed: rows from
+/// before deadlines were validated hold free text or a blank, and they must
+/// stay completable. Such an echo is stale, too, once the row has changed.
 pub fn expect_deadline(mut task: Task, expected: Option<&str>) -> Result<Task> {
-    if let Some(expected) = expected {
-        task.deadline = match expected.trim() {
-            "" => None,
-            d => Some(normalize_when(d)?),
-        };
+    let Some(expected) = expected.map(str::trim) else {
+        return Ok(task);
+    };
+    let stored = task.deadline.as_deref().unwrap_or_default().trim();
+    if expected != stored {
+        task.deadline = normalized_deadline(Some(expected)).map_err(|_| {
+            let handle = task.pt_id.as_deref().unwrap_or(&task.id);
+            crate::Error::Other(format!(
+                "{handle} changed since it was read: {expected:?} is neither its deadline \
+                 ({stored}) nor a date; nothing was closed"
+            ))
+        })?;
     }
     Ok(task)
+}
+
+/// Whether `day` is a bare date and `deadline` falls on it, operator time:
+/// `pt list` shows a timed deadline as its date. That names one occurrence of
+/// an `every` rule, whose next one is on a later day. An `every!` rule counts
+/// from the completion and can land on the same day again.
+fn is_due_on(deadline: Option<&str>, day: Option<&str>) -> bool {
+    let (Some(deadline), Some(day)) = (deadline, day) else {
+        return false;
+    };
+    matches!(parse_when(day), Ok(When::Date(_)))
+        && normalize_when(deadline).is_ok_and(|d| d.get(..10) == Some(day))
+}
+
+/// Whether two deadlines name the same occurrence. Normalised forms are
+/// compared: rows written before deadlines were normalised must still match
+/// the value a client echoes back. A value that does not parse matches only
+/// itself.
+pub fn same_occurrence(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (normalize_when(a), normalize_when(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => a == b,
+        },
+        _ => false,
+    }
 }
 
 /// True when an advance failed because the next occurrence is outside the
@@ -4058,11 +4119,192 @@ mod tests {
         })
         .unwrap();
         let read = resolve_for_lookup(&db, &task.id, true).unwrap();
-        let pinned = expect_deadline(read, Some("2099-01-01T09:00:00Z")).unwrap();
+        // Another spelling of that instant: the stored one is matched as text.
+        let pinned = expect_deadline(read, Some("2099-01-01T09:00:00+00:00")).unwrap();
         assert!(matches!(
             mark_done(&db, &pinned, &EventCtx::test()).unwrap(),
             DoneOutcome::Advanced { .. }
         ));
+    }
+
+    /// A daily task due 2099-01-01 09:00, its stored deadline then forced to
+    /// `stored` (a value from before deadlines were validated).
+    fn recurring_stored_as(db: &Db, rule: &str, stored: &str) -> Task {
+        let mut new = NewTask::minimal("legacy recurring");
+        new.deadline = Some("2099-01-01T09:00:00+00:00".into());
+        let ext = Extensions {
+            recurrence: Some(crate::recurrence::parse(rule).unwrap()),
+            ..Default::default()
+        };
+        let task = create_with_extensions(db, new, ext, &EventCtx::test()).unwrap();
+        store_deadline(db, &task.id, stored);
+        task_by_uuid(db, &task.id).unwrap()
+    }
+
+    fn store_deadline(db: &Db, id: &str, stored: &str) {
+        db.with_conn(|c| {
+            c.execute("UPDATE tasks SET deadline=?1 WHERE id=?2", [stored, id])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_echoed_deadline_matches_even_when_it_is_not_a_date() {
+        // The cockpit echoes every task's stored deadline. Parsing the echo
+        // failed the close on free text and refused a blank as stale.
+        let (_dir, db) = fresh_db();
+        let ctx = EventCtx::test();
+        for stored in ["in two weeks", "2026-12-22 (EOD)", "", "  "] {
+            let once = create(&db, NewTask::minimal("one-off"), &ctx).unwrap();
+            store_deadline(&db, &once.id, stored);
+            let once = task_by_uuid(&db, &once.id).unwrap();
+            let pinned = expect_deadline(once, Some(stored)).unwrap();
+            assert_eq!(
+                mark_done(&db, &pinned, &ctx).unwrap(),
+                DoneOutcome::Completed,
+                "{stored:?}"
+            );
+
+            let seen = recurring_stored_as(&db, "every! 3 days", stored);
+            let pinned = expect_deadline(seen.clone(), Some(stored)).unwrap();
+            assert!(
+                matches!(
+                    mark_done(&db, &pinned, &ctx).unwrap(),
+                    DoneOutcome::Advanced { .. }
+                ),
+                "{stored:?}"
+            );
+            // The row has moved on: the echo is refused as stale, whether the
+            // caller holds the old snapshot or the server reads the row anew.
+            let now = task_by_uuid(&db, &seen.id).unwrap();
+            for again in [Ok(pinned), expect_deadline(now, Some(stored))] {
+                let err = again.and_then(|t| mark_done(&db, &t, &ctx)).unwrap_err();
+                let err = err.to_string();
+                assert!(err.contains(" changed since it was read: "), "{err}");
+            }
+        }
+        // Text that is neither the stored value nor a date closes nothing.
+        let t = create(&db, NewTask::minimal("typo"), &ctx).unwrap();
+        assert!(expect_deadline(t, Some("2099-13-01")).is_err());
+    }
+
+    #[test]
+    fn a_bare_date_names_the_occurrence_due_that_day() {
+        // `pt list` prints a timed deadline as its date; passing that date
+        // was refused as "already completed or edited".
+        let (_dir, db) = fresh_db();
+        let ctx = EventCtx::test();
+        let stored = "2099-01-01T09:00:00+00:00";
+        let task = recurring_stored_as(&db, "every day at 09:00", stored);
+        for other in ["2099-01-02", "2099-01-01T10:00:00+00:00", ""] {
+            let pinned = expect_deadline(task.clone(), Some(other)).unwrap();
+            let err = mark_done(&db, &pinned, &ctx).unwrap_err().to_string();
+            assert!(
+                err.contains(" changed since it was read: "),
+                "{other}: {err}"
+            );
+        }
+        let pinned = expect_deadline(task.clone(), Some("2099-01-01")).unwrap();
+        mark_done(&db, &pinned, &ctx).unwrap();
+        let now = task_by_uuid(&db, &task.id).unwrap();
+        assert_eq!(now.deadline.as_deref(), Some("2099-01-02T09:00:00+00:00"));
+        let pinned = expect_deadline(now, Some("2099-01-01")).unwrap();
+        assert!(mark_done(&db, &pinned, &ctx).is_err(), "advanced twice");
+
+        // `every!` counts from the completion, so its next occurrence can be
+        // due the same day: there a date does not say which one was seen.
+        let task = recurring_stored_as(&db, "every! 3 days", stored);
+        let pinned = expect_deadline(task, Some("2099-01-01")).unwrap();
+        assert!(mark_done(&db, &pinned, &ctx).is_err());
+
+        // The day is the operator's, not the one in an old row's offset.
+        let old = recurring_stored_as(&db, "every day", "2099-07-02T00:30:00+05:00");
+        let pin = |day| mark_done(&db, &expect_deadline(old.clone(), Some(day)).unwrap(), &ctx);
+        assert!(pin("2099-07-02").is_err());
+        assert!(pin("2099-07-01").is_ok());
+    }
+
+    #[test]
+    fn a_stale_completion_is_reported_before_any_gate() {
+        // An advance resets the criteria, so a stale caller was told to
+        // check them; doing that closed the next occurrence too.
+        let (_dir, db) = fresh_db();
+        let ctx = EventCtx::test();
+        let mut new = NewTask::minimal("restore drill");
+        new.deadline = Some("2099-01-01".into());
+        let ext = Extensions {
+            recurrence: Some(crate::recurrence::parse("every week").unwrap()),
+            acceptance: vec!["restic check: 0 errors".into()],
+            ..Default::default()
+        };
+        let seen = create_with_extensions(&db, new, ext, &ctx).unwrap();
+        let stale = |db: &Db| match mark_done(db, &seen, &ctx).unwrap_err() {
+            crate::Error::Other(e) => assert!(e.contains(" changed since it was read: "), "{e}"),
+            e => panic!("not reported as stale: {e}"),
+        };
+
+        // The occurrence it saw is still gated on its criteria.
+        let unchecked = mark_done(&db, &seen, &ctx).unwrap_err();
+        assert!(matches!(unchecked, crate::Error::Blocked(_)), "{unchecked}");
+        crate::criteria::check(&db, &seen.id, 1, None, &ctx).unwrap();
+        mark_done(&db, &seen, &ctx).unwrap();
+        stale(&db);
+
+        // A closed series still says so.
+        let status = |s: &str| {
+            db.with_conn(|c| {
+                Ok(c.execute("UPDATE tasks SET status_v2=?1 WHERE id=?2", [s, &seen.id])?)
+            })
+            .unwrap()
+        };
+        status("dismissed");
+        crate::criteria::check(&db, &seen.id, 1, None, &ctx).unwrap();
+        let closed = mark_done(&db, &seen, &ctx).unwrap_err().to_string();
+        assert!(closed.contains("terminal"), "{closed}");
+        status("todo");
+
+        // So is one that has gained an open prerequisite meanwhile.
+        let blocker = create(&db, NewTask::minimal("blocker"), &ctx).unwrap();
+        add_dependency(&db, &seen.id, &blocker.id, &ctx).unwrap();
+        stale(&db);
+        let now = task_by_uuid(&db, &seen.id).unwrap();
+        assert_eq!(now.deadline.as_deref(), Some("2099-01-08"));
+        let gated = mark_done(&db, &now, &ctx).unwrap_err();
+        assert!(matches!(gated, crate::Error::Blocked(_)), "{gated}");
+    }
+
+    #[test]
+    fn a_machine_handle_is_a_stored_id_before_it_is_a_pt_number() {
+        let (_dir, db) = fresh_db();
+        let first = create(&db, NewTask::minimal("alpha"), &EventCtx::test()).unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+                 VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let found = |handle: &str| task_by_handle(&db, handle).map(|t| t.title);
+        assert_eq!(found("1").unwrap(), "legacy");
+        for handle in [
+            "PT-1",
+            "pt-1",
+            " PT-1 ",
+            &first.id,
+            &first.id.to_uppercase(),
+        ] {
+            assert_eq!(found(handle).unwrap(), "alpha", "{handle}");
+        }
+        // Once that row is gone, "1" is nobody: not PT-1, not a title.
+        delete_task(&db, "1", &EventCtx::test()).unwrap();
+        for handle in ["1", "alpha", "", "PT-7"] {
+            assert!(found(handle).is_err(), "{handle:?}");
+        }
+        let gone = found("ffffffff-ffff-ffff-ffff-ffffffffffff").unwrap_err();
+        assert!(gone.to_string().starts_with("no task with uuid "), "{gone}");
     }
 
     #[test]
