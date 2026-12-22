@@ -364,26 +364,59 @@ fn handle(s: &Side) -> String {
     s.pt_id.clone().unwrap_or_else(|| s.id.clone())
 }
 
+/// Is `s` shaped like a PT-number ("PT-5", any case)?
+fn pt_shaped(s: &str) -> bool {
+    s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("PT-"))
+}
+
+/// Marks a journaled handle as a stored primary key, never a PT-number.
+const KEY_HANDLE: &str = "id:";
+
+/// How a merge journals a task it moved: its PT-number, else its stored key.
+/// A key shaped like a PT-number would read back as another row's PT-number,
+/// so that one carries [`KEY_HANDLE`].
 fn pt_handle(tx: &rusqlite::Transaction<'_>, uuid: &str) -> Result<String> {
     let pt: Option<String> = tx
         .query_row("SELECT pt_id FROM tasks WHERE id=?1", [uuid], |r| r.get(0))
         .optional()?
         .flatten();
-    Ok(pt.unwrap_or_else(|| uuid.to_string()))
+    Ok(match pt {
+        Some(pt) => pt,
+        None if pt_shaped(uuid) => format!("{KEY_HANDLE}{uuid}"),
+        None => uuid.to_string(),
+    })
 }
 
+/// The task a journaled handle names. A PT-number is a PT-number first: the
+/// journal writes one whenever the task has it, and a legacy row whose
+/// primary key merely looks like "PT-5" is not the task whose pt_id is PT-5.
+/// Anything else is a stored key first, as it always was.
 fn resolve_handle(tx: &rusqlite::Transaction<'_>, handle: &str) -> Result<Option<String>> {
-    let by_id: Option<String> = tx
-        .query_row("SELECT id FROM tasks WHERE id=?1", [handle], |r| r.get(0))
-        .optional()?;
-    if by_id.is_some() {
-        return Ok(by_id);
+    let by_id = |key: &str| -> Result<Option<String>> {
+        Ok(tx
+            .query_row("SELECT id FROM tasks WHERE id=?1", [key], |r| r.get(0))
+            .optional()?)
+    };
+    if let Some(key) = handle.strip_prefix(KEY_HANDLE) {
+        return by_id(key);
     }
-    Ok(tx
-        .query_row("SELECT id FROM tasks WHERE pt_id=?1", [handle], |r| {
-            r.get(0)
-        })
-        .optional()?)
+    let by_pt = || -> Result<Option<String>> {
+        Ok(tx
+            .query_row("SELECT id FROM tasks WHERE pt_id=?1", [handle], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    };
+    if pt_shaped(handle) {
+        if let Some(found) = by_pt()? {
+            return Ok(Some(found));
+        }
+        return by_id(handle);
+    }
+    match by_id(handle)? {
+        Some(found) => Ok(Some(found)),
+        None => by_pt(),
+    }
 }
 
 fn json_str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
@@ -1402,6 +1435,88 @@ mod tests {
     /// Undo of a merge deletes the copied rule. A deadline edit after the
     /// merge rewrites that rule's next occurrence and anchor; the delete
     /// must not throw the edited schedule away. An untouched copy still goes.
+    /// A merge journals each moved task by its PT-number. A legacy store may
+    /// hold a row whose primary key is itself shaped like a PT-number (here
+    /// "PT-N" with pt_id PT-99, N the waiter's number). Undo must put the
+    /// dependency back on the waiter the merge named, not on that row.
+    #[test]
+    fn undo_merge_reads_a_pt_number_as_a_pt_number_not_a_stored_key() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let canon = add(&db, "Archive the old build logs");
+        let dup = add(&db, "Old build logs archive");
+        let waiter = add(&db, "publish the archive report");
+        tasks::add_dependency(&db, &waiter.id, &dup.id, &ctx).unwrap();
+        let m = merge(&db, &dup.id, &canon.id, None, &ctx).unwrap();
+        let waiter_pt = waiter.pt_id.clone().unwrap();
+        assert_eq!(m.dependents_moved, std::slice::from_ref(&waiter_pt));
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+                 VALUES(?1,'PT-99','decoy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [&waiter_pt],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        tasks::undo_last(&db, &ctx).unwrap();
+        let on = |from: &str| -> Vec<String> {
+            db.with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='depends_on'",
+                )?;
+                let rows = st.query_map([from], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            on(&waiter.id),
+            std::slice::from_ref(&dup.id),
+            "waiter depends on the duplicate again"
+        );
+        assert!(
+            on(&waiter_pt).is_empty(),
+            "the decoy row gained a dependency"
+        );
+    }
+
+    /// The other direction: the moved task is itself a row with no pt_id whose
+    /// key looks like "PT-7", while another task really is PT-7.
+    #[test]
+    fn undo_merge_finds_a_key_shaped_like_a_pt_number_when_another_task_owns_it() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let canon = add(&db, "Archive the old build logs");
+        let dup = add(&db, "Old build logs archive");
+        let real = add(&db, "unrelated owner of the number");
+        let real_pt = real.pt_id.clone().unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+                 VALUES(?1,NULL,'legacy waiter','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [&real_pt],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        tasks::add_dependency(&db, &real_pt, &dup.id, &ctx).unwrap();
+        merge(&db, &dup.id, &canon.id, None, &ctx).unwrap();
+        tasks::undo_last(&db, &ctx).unwrap();
+        let deps = |from: &str| -> Vec<String> {
+            db.with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='depends_on'",
+                )?;
+                let rows = st.query_map([from], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
+            })
+            .unwrap()
+        };
+        assert_eq!(deps(&real_pt), std::slice::from_ref(&dup.id));
+        assert!(deps(&real.id).is_empty());
+    }
+
     #[test]
     fn undo_merge_keeps_a_recurrence_edited_after_the_copy() {
         let ctx = EventCtx::test();
