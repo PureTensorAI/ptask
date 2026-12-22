@@ -1072,6 +1072,31 @@ pub fn same_occurrence(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+/// A short, stable name for one occurrence of a recurring task, derived from
+/// its deadline (normalised, so the stored and echoed forms agree). Eight hex
+/// digits: callback data has a 64-byte budget, and this only has to tell one
+/// occurrence from the next.
+pub fn occurrence_token(deadline: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = normalize_when(deadline).unwrap_or_else(|_| deadline.to_string());
+    hex::encode(&Sha256::digest(canonical.as_bytes())[..4])
+}
+
+/// The token of the occurrence `task_uuid` is on right now, or `None` when
+/// the task is not recurring (or has no deadline to name an occurrence by).
+pub fn current_occurrence_token(db: &Db, task_uuid: &str) -> Result<Option<String>> {
+    let conn = db.get()?;
+    let deadline: Option<Option<String>> = conn
+        .query_row(
+            "SELECT t.deadline FROM pt_recurrence r JOIN tasks t ON t.id = r.task_uuid
+             WHERE r.task_uuid = ?1",
+            [task_uuid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(deadline.flatten().map(|d| occurrence_token(&d)))
+}
+
 /// True when an advance failed because the next occurrence is outside the
 /// representable range, i.e. the series is over.
 fn series_has_ended(e: &crate::Error) -> bool {

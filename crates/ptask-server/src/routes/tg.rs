@@ -30,7 +30,8 @@ pub fn router() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 pub struct CallbackReq {
-    /// Raw callback_data: `ptdone:<uuid>` | `ptsnooze:<uuid>` | `ptdismiss:<uuid>`
+    /// Raw callback_data: `ptdone:<uuid>[:<occurrence>]` | `ptsnooze:<uuid>` |
+    /// `ptdismiss:<uuid>`
     /// or `ptapprove:AP-n` / `ptreject:AP-n`.
     pub data: String,
     /// Telegram callback query id — the idempotency key for this tap.
@@ -75,7 +76,11 @@ fn callback_blocking(
     if req.callback_id.is_empty() {
         return err(StatusCode::BAD_REQUEST, "callback_id must be non-empty");
     }
-    let uuid = rest;
+    // A Done button for a recurring task also names its occurrence.
+    let (uuid, occurrence) = match (verb, rest.split_once(':')) {
+        ("ptdone", Some((uuid, token))) => (uuid, Some(token)),
+        _ => (rest, None),
+    };
 
     // A non-forwarder's key is namespaced by its client id, so it can never
     // pre-claim (and so swallow) the callback id of the operator's real tap.
@@ -103,6 +108,38 @@ fn callback_blocking(
             })),
         )
             .into_response();
+    }
+
+    if verb == "ptdone" {
+        match ptask_core::tasks::current_occurrence_token(&state.db, &task.id) {
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
+            // Not recurring: there is only one occurrence to close.
+            Ok(None) => {}
+            Ok(Some(current)) if occurrence == Some(current.as_str()) => {}
+            // Telegram keeps the button after it is tapped and long after the
+            // occurrence it was sent for is over; closing "the task" now
+            // would close the next occurrence.
+            Ok(Some(_)) if occurrence.is_some() => {
+                return err(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "this Done button is for an earlier occurrence of {pt_id}, which has \
+                         already been closed or changed; nothing was changed"
+                    ),
+                );
+            }
+            // An older button carries no occurrence, so it cannot say which
+            // one it was for. Refusing is the safe answer for a recurring task.
+            Ok(Some(_)) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "this Done button does not say which occurrence of {pt_id} it was for; \
+                         nothing was changed. Use the newest reminder, or mark it done in pTask"
+                    ),
+                );
+            }
+        }
     }
 
     // A configured forwarder relays the operator's tap, so Telegram is the
