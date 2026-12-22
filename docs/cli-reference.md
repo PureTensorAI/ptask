@@ -344,7 +344,7 @@ HTTP MCP mounts at /mcp in `pt serve` (hal token only) — docs/agent-surface.md
 | `pt depend <query> --on <target> [--clear]` | dependency edges in `task_links`; `pt next` hides tasks with unmet deps; **`pt done` refuses (exit non-zero, names the open blockers) while any prerequisite is still open** — dismissed prerequisites count as satisfied; `pt start` / claim are not gated (only closing is); no `--on` shows current edges |
 | `pt review [--stale-days N]` | interactive sweep of stale tasks (TTY: k/d/x/s/q; non-TTY prints the list) |
 | `pt search <query…> [-n N]` | FTS5 full-text over titles + descriptions; free text: every word must match, punctuation and AND/OR/NOT are literal (`follow-up`, `c++`, `PT-2201` just work), a trailing `*` matches a prefix |
-| `pt bulk '<filter>' --set-priority P \| --done \| --dismiss [-m NOTE] [--dry-run]` | one action across every DSL match; `--note` journals the same note with each completion or dismissal |
+| `pt bulk '<filter>' --set-priority P \| --done \| --dismiss [-m NOTE] [--dry-run]` | one action across every DSL match; `--note` journals the same note with each completion or dismissal. With `--idempotency-key` the first run fixes the selection, an empty one too: a retry finishes what is left of it (tasks still open and, for `--done`, recurring ones still on the selected occurrence) even where the filter no longer matches, and never touches later matches, so give every scheduled run its own key. A recurring task whose occurrence moved is named and left alone (`moved` in `--json`). `--dry-run` with a used key previews that |
 | `pt done <q1> <q2> …` | done now accepts multiple tasks |
 
 Globals (v2.0.0): `--json` on task-facing verbs emits machine-readable

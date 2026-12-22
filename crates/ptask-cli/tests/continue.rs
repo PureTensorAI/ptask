@@ -253,3 +253,106 @@ fn the_claimed_next_task_comes_with_a_token_that_heartbeats() {
     let stale = pt.run(&["heartbeat", id, "--claim", "not-the-token"]);
     assert!(!stale.status.success(), "a wrong token is refused");
 }
+
+#[test]
+fn a_keyed_retry_by_title_words_replays_the_task_it_closed() {
+    let pt = Pt::new();
+    pt.ok(&["add", "--raw", "Write the changelog"]); // PT-1
+    pt.ok(&["add", "--raw", "-p", "urgent", "Ship the release"]); // PT-2
+    let args = [
+        "--idempotency-key",
+        "cc-w",
+        "done",
+        "changelog",
+        "--claim-next",
+    ];
+    let first = pt.json(&args);
+    assert_eq!(first["results"][0]["pt_id"], "PT-1", "{first}");
+    assert_eq!(first["claimed_next"]["pt_id"], "PT-2", "{first}");
+    // The words match nothing; then only another, open task; then the closed
+    // task is gone altogether.
+    let since: [&[&str]; 3] = [
+        &["list"],
+        &["add", "--raw", "Publish the changelog page"], // PT-3
+        &["rm", "PT-1", "--yes"],
+    ];
+    for step in since {
+        pt.ok(step);
+        let retry = pt.json(&args);
+        let closed = &retry["results"][0];
+        assert_eq!(closed["outcome"], "replayed", "{step:?}: {retry}");
+        assert_eq!(closed["task_uuid"], first["results"][0]["task_uuid"]);
+        assert_eq!(retry["claimed_next"]["pt_id"], "PT-2", "{step:?}: {retry}");
+    }
+    assert_eq!(pt.json(&["show", "PT-3"])["status"], "todo");
+    // The key still belongs to this actor and these arguments.
+    assert!(!pt.run_as("other", &args).status.success());
+    let noted = [&args[..], &["-m", "changed"]].concat();
+    assert!(!pt.run(&noted).status.success());
+}
+
+#[test]
+fn a_keyed_retry_replays_a_recurring_close_that_ended_since() {
+    let pt = Pt::new();
+    pt.ok(&["add", "Water plants every day", "--deadline", "2099-01-01"]); // PT-1
+    pt.ok(&["add", "--raw", "Ship the release"]); // PT-2
+    let args = [
+        "--idempotency-key",
+        "cc-rec",
+        "done",
+        "water plants",
+        "--expected-deadline",
+        "2099-01-01",
+        "--claim-next",
+    ];
+    let first = pt.json(&args);
+    assert_eq!(first["results"][0]["outcome"], "advanced", "{first}");
+    pt.ok(&["dismiss", "PT-1"]);
+    let retry = pt.json(&args);
+    assert_eq!(retry["results"][0]["outcome"], "replayed", "{retry}");
+    assert_eq!(retry["results"][0]["pt_id"], "PT-1", "{retry}");
+    assert_eq!(retry["claimed_next"]["pt_id"], "PT-2", "{retry}");
+    assert_eq!(pt.json(&["show", "PT-1"])["deadline"], "2099-01-02");
+}
+
+#[test]
+fn a_keyed_retry_replays_although_its_words_name_another_task_now() {
+    // Without --claim-next too, and for the other keyed verbs.
+    for verb in [&["done"][..], &["dismiss"], &["priority"]] {
+        let pt = Pt::new();
+        pt.ok(&["add", "--raw", "Write the changelog"]); // PT-1
+        let level: &[&str] = if verb == ["priority"] { &["4"] } else { &[] };
+        let args = [&["--idempotency-key", "k"], verb, &["changelog"], level].concat();
+        pt.ok(&args);
+        pt.ok(&["edit", "PT-1", "--title", "Release notes"]);
+        pt.ok(&["add", "--raw", "Publish the changelog page"]); // PT-2
+        let retry = pt.json(&args);
+        assert_eq!(
+            (&retry["pt_id"], &retry["outcome"]),
+            (&"PT-1".into(), &"replayed".into())
+        );
+        assert_eq!(pt.json(&["show", "PT-2"])["status"], "todo");
+    }
+}
+
+#[test]
+fn a_retry_that_still_has_to_claim_skips_the_task_it_advanced() {
+    let pt = Pt::new();
+    pt.ok(&[
+        "add",
+        "-p",
+        "critical",
+        "Drill every day",
+        "--deadline",
+        "2099-01-01",
+    ]); // PT-1
+    pt.ok(&["add", "--raw", "Ship the release"]); // PT-2
+    let args = ["--idempotency-key", "k", "done", "PT-1", "--claim-next"];
+    assert_eq!(pt.json(&args)["claimed_next"]["pt_id"], "PT-2");
+    // The first run died between the close and the claim.
+    let db = ptask_core::Db::open(pt.dir.path().join("tasks.db")).unwrap();
+    let forget = "DELETE FROM pt_event_log WHERE uuid='k:claim-next'";
+    db.with_conn(|c| Ok(c.execute(forget, [])?)).unwrap();
+    pt.ok(&["release", "PT-2", "--force"]);
+    assert_eq!(pt.json(&args)["claimed_next"]["pt_id"], "PT-2");
+}
