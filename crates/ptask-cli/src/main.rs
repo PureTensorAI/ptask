@@ -178,7 +178,8 @@ enum Command {
     Flux(FluxArgs),
     /// Reverse your own most recent undoable mutation (done/dismiss/create).
     ///
-    /// done/dismiss → reopen (a merge is fully reversed); create → delete.
+    /// done/dismiss → reopen (a merge is fully reversed, or refused when a
+    /// dependency it would restore now closes a cycle); create → delete.
     /// Only the caller's own events
     /// ($PTASK_ACTOR) are candidates. Undoing a create deletes the task
     /// permanently, so it asks first and, without a TTY, refuses unless --yes.

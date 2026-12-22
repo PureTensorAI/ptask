@@ -225,7 +225,8 @@ but not dismissed, and a done target is refused when the duplicate still
 has open dependents (moving them onto closed work would unblock them) or
 unchecked criteria (a done task cannot owe them).
 `pt undo` of a merge reopens the duplicate and moves back what the merge
-carried, the criteria included. Honours `--idempotency-key`.
+carried, the criteria included; it refuses, changing nothing, when a
+dependency it would restore now closes a cycle. Honours `--idempotency-key`.
 
 ### `pt dismiss <query> [-m | --note TEXT]`
 
@@ -376,7 +377,7 @@ not-yet-retired consumers).
 | Verb | Use |
 |---|---|
 | `pt log <query> [-n N]` | attributed event history for a task: when, who (actor), via which surface, what |
-| `pt undo [--yes]` | reverse **your own** most recent eligible mutation (the caller's actor, `$PTASK_ACTOR`, default `shell`, through the CLI/TUI surface: a task a `pt mcp` server added under your actor is not yours) within your last 50 task events (done/dismiss → reopen, a merge fully reversed, create → delete); a later event on that task by anyone protects it, including claims, promotions, edits and prior reversals. Acceptance-criteria journal events (`task.criterion_*`, `task.criteria_reset`) and `task.noted` are transparent: they are not undo targets and they do not count as a later change, so `pt add --ac` still undoes the create, a criteria edit after your close does not let undo skip that close, and a note never shadows the close it follows. A created task that another task depends on or is depended on by, that parents another task, or that an approval references, is never deleted: when your most recent undoable change is such a create, undo refuses and names it rather than reaching further back. Undoing a create deletes the task permanently, so it names the PT-N and title and asks first; without a TTY (or with `--json`) it refuses unless `--yes`. Selection and reversal are atomic (a plan confirmed at the prompt is re-checked before anything changes); the reversal is itself attributed. |
+| `pt undo [--yes]` | reverse **your own** most recent eligible mutation (the caller's actor, `$PTASK_ACTOR`, default `shell`, through the CLI/TUI surface: a task a `pt mcp` server added under your actor is not yours) within your last 50 task events (done/dismiss → reopen; a merge fully reversed, or refused when a dependency it would restore now closes a cycle; create → delete); a later event on that task by anyone protects it, including claims, promotions, edits and prior reversals. Acceptance-criteria journal events (`task.criterion_*`, `task.criteria_reset`) and `task.noted` are transparent: they are not undo targets and they do not count as a later change, so `pt add --ac` still undoes the create, a criteria edit after your close does not let undo skip that close, and a note never shadows the close it follows. A created task that another task depends on or is depended on by, that parents another task, or that an approval references, is never deleted: when your most recent undoable change is such a create, undo refuses and names it rather than reaching further back. Undoing a create deletes the task permanently, so it names the PT-N and title and asks first; without a TTY (or with `--json`) it refuses unless `--yes`. Selection and reversal are atomic (a plan confirmed at the prompt is re-checked before anything changes); the reversal is itself attributed. |
 | `pt token create <client_id> [--scope read\|capture\|write\|admin]` | mint a named scoped API token (plain value shown ONCE; only the sha256 is stored) |
 | `pt token list` | client, scope, active/revoked, created/last-used |
 | `pt token revoke <client_id>` | revoke all active tokens for a client |

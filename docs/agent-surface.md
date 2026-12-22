@@ -140,7 +140,7 @@ commit; a scoring failure does not roll back a successful edit.
   `sync_status` entry; the git webhook lists it under `errors`;
   `POST /capture/resolve` answers 200 and simply leaves the blocked task
   open (it is missing from `closed` and `pt_ids`; the refusal is only in the
-  server log); the cockpit sidecar relays `pt done`'s refusal with HTTP 500;
+  server log); the cockpit sidecar relays `pt done`'s refusal with HTTP 409;
   MCP answers with a JSON-RPC invalid-params error. Chains (`3 on 2 on 1`) enforce strict order; fan-out (`2 on 1`,
   `3 on 1`) lets 2 and 3 close in any order once 1 is done. A dismissed
   prerequisite counts as satisfied. `task_show` returns `blocked_by`.
