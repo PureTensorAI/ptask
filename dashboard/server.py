@@ -20,7 +20,14 @@ Endpoints
   GET  /api/tasks/<id>/events   -> journal history (newest first; default 60)
   GET  /api/tasks/<id>/notes    -> notes + closure evidence (SQL; not capped
                                    by the events window)
-  POST /api/tasks/<id>/done {note?} -> shells `pt done [--note=] <id>`
+  POST /api/tasks/<id>/done {note?, expected_deadline?}
+                                -> shells `pt done [--note=]
+                                   [--expected-deadline=] -- <id>`.
+                                   expected_deadline, the deadline last seen
+                                   ("" = none), makes a retry safe: once a
+                                   recurring task has moved on the answer is
+                                   422 and nothing changes. A pt older than
+                                   3.58.8 closes without that check
   POST /api/tasks/<id>/note {text} -> shells `pt note <id> -- <text>`
   POST /api/tasks/<id>/dismiss {note?} -> shells `pt dismiss [--note=] <id>`
   POST /api/tasks/<id>/priority {level:1..5} -> shells `pt priority <id> <level>`
@@ -978,28 +985,44 @@ def pt_exec(args: list[str]) -> tuple[bool, str]:
                              timeout=20, env=env)
         ok = out.returncode == 0
         return ok, (out.stdout + out.stderr).strip()
+    except subprocess.TimeoutExpired as e:  # its text is the whole command line
+        return False, f"pt did not answer within {e.timeout:g} s; the change may have landed"
     except Exception as e:  # noqa: BLE001
         return False, f"exec error: {e}"
 
 
-_PT_DONE_EXPECTED_DEADLINE = False
+def _pt_identity():
+    """Which pt binary is installed now, or None when that can't be told."""
+    try:
+        st = os.stat(PT_BIN)
+    except OSError:
+        return None
+    return PT_BIN, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+
+_PT_DONE_EXPECTED_DEADLINE = None  # _pt_identity() of a pt that has the flag
 
 
 def pt_done_supports_expected_deadline() -> bool:
-    """Whether the installed pt accepts `pt done --expected-deadline`.
+    """Whether to pass `--expected-deadline` to the installed `pt done`.
 
     The sidecar often runs ahead of the installed binary; an old pt rejects
     the unknown flag (rc=2), which would fail every close. Probe `pt done
-    --help` and cache only a positive answer, so upgrading pt is noticed
-    without a sidecar restart.
+    --help` and cache only a positive answer, for that binary only, so both
+    an upgrade and a rollback of pt are noticed without a sidecar restart.
+    A failed probe is no answer: pass the flag and cache nothing. A pt that
+    has it enforces the pin; one that lacks it refuses and changes nothing.
     """
     global _PT_DONE_EXPECTED_DEADLINE
-    if _PT_DONE_EXPECTED_DEADLINE:
+    pt = _pt_identity()
+    if pt is not None and _PT_DONE_EXPECTED_DEADLINE == pt:
         return True
     ok, msg = pt_exec(["done", "--help"])
-    if ok and "--expected-deadline" in msg:
-        _PT_DONE_EXPECTED_DEADLINE = True
-    return _PT_DONE_EXPECTED_DEADLINE
+    if not ok:
+        return True
+    supported = "--expected-deadline" in msg
+    _PT_DONE_EXPECTED_DEADLINE = pt if supported else None
+    return supported
 
 
 def _pt_dashboard_env(*, actor: str | None = None) -> dict[str, str]:
@@ -1764,7 +1787,7 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 return self._json({"error": err}, 400)
             expected = body.get("expected_deadline")
-            if expected is not None and (not isinstance(expected, str) or len(expected) > 64):
+            if expected is not None and not isinstance(expected, str):
                 return self._json({"error": "expected_deadline must be a string"}, 400)
             args = (["done"] + ([f"--note={note}"] if note is not None else [])
                     + ([f"--expected-deadline={expected}"]
