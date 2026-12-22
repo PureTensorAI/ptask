@@ -277,6 +277,7 @@ html{height:100%} body{min-height:100%}
   max-height:calc(100vh - 40px);overflow-y:auto}   /* short viewports / 200% zoom: scroll, don't clip */
 .modal-card h3{font-family:var(--font-head);font-size:15px;font-weight:800;margin-bottom:10px;color:var(--text)}
 .modal-body{font-size:13px;color:var(--muted);line-height:1.45;margin-bottom:18px;word-break:break-word}
+.modal-err{font-size:13px;color:var(--p5t);line-height:1.45;margin-bottom:16px;max-height:30vh;overflow-y:auto}
 .modal-actions{display:flex;gap:10px;justify-content:flex-end}
 .mbtn{font-family:var(--font);font-size:12px;font-weight:700;cursor:pointer;border-radius:var(--chip-radius);
   padding:8px 16px;border:1px solid var(--border);background:transparent;color:var(--text);transition:all .15s}
@@ -284,6 +285,7 @@ html{height:100%} body{min-height:100%}
 .mbtn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .mbtn.primary{background:var(--grad);color:var(--ink);border:none}
 .mbtn.primary:hover{filter:brightness(1.08)}
+.mbtn:disabled{opacity:.5;cursor:default}
 /* ---- task composer (title + description + severity + deadline) ---- */
 .modal-card.compose{max-width:520px}
 .cform{display:flex;flex-direction:column;gap:15px}
@@ -1169,6 +1171,7 @@ html:has(.menu-open),html.sheet-open,html:has(.modal:not([hidden])){overflow:hid
       <label for="confirm-note">Evidence <span class="opt">(optional) · how was it verified?</span></label>
       <textarea id="confirm-note" rows="2" maxlength="4000" placeholder="PR, commit, test run, readback"></textarea>
     </div>
+    <p class="modal-err" id="confirm-err" role="alert" hidden></p>
     <div class="modal-actions">
       <button type="button" class="mbtn" id="confirm-cancel">Cancel</button>
       <button type="button" class="mbtn primary" id="confirm-ok"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg> Mark done</button>
@@ -1219,7 +1222,7 @@ const PTXT={5:'var(--p5t)',4:'var(--p4t)',3:'var(--p3t)',2:'var(--p2t)',1:'var(-
 const PNAME={5:'CRITICAL',4:'URGENT',3:'HIGH',2:'NORMAL',1:'LOW'};
 let seenCrit=new Set(), first=true;
 let _critExpanded=new Set();   // uuids of critical cards expanded in place (survives 15s refresh)
-let _popupOpen=false, _taskTitle={}, _taskDeadline={}, _pmId=null, _pmCur=null, _sev=2;
+let _popupOpen=false, _loadSkipped=false, _taskTitle={}, _taskDeadline={}, _pmId=null, _pmCur=null, _sev=2;
 
 /* ---- domain engine: config supplies the hats, while an empty list expands to
    the built-in two-domain classifier. Every renderer consumes this one list. */
@@ -1429,20 +1432,27 @@ async function api(p){
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600);}
 
 /* ---- done + quick-add (writes shell out to pt) ---- */
-async function markDone(id,note){
-  // Send the occurrence the cockpit displayed so a recurring task is not advanced twice.
-  const seen=Object.prototype.hasOwnProperty.call(_taskDeadline,id)?{expected_deadline:_taskDeadline[id]}:{};
-  const body=JSON.stringify(note?{note,...seen}:seen);
-  try{const r=await fetch('/api/tasks/'+encodeURIComponent(id)+'/done',{method:'POST',headers:{'Content-Type':'application/json'},body});
-    const j=await r.json(); toast(j.ok?('✓ '+id+' done'+(note?' · evidence noted':'')):('✗ '+(j.message||j.error||'failed'))); if(j.ok) load();
-  }catch(e){toast('✗ '+e.message);}
+/* The occurrence on the board, sent with a close so a recurring task is not
+   advanced twice. */
+function seenOccurrence(id){
+  return Object.prototype.hasOwnProperty.call(_taskDeadline,id)?{expected_deadline:_taskDeadline[id]}:{};
+}
+/* why: '' once closed, else what went wrong. moved: the server says the
+   occurrence in `seen` is no longer the current one (pt's own words: the
+   status is shared with other refusals). */
+async function markDone(id,note,seen){
+  let why='';
+  try{const r=await fetch('/api/tasks/'+encodeURIComponent(id)+'/done',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(note?{note,...seen}:seen)});
+    const j=await r.json(); if(!j.ok) why=j.message||j.error||'failed';
+  }catch(e){why='No answer ('+e.message+'). It may have been closed after all.';}
+  return {why,moved:why.includes(' changed since it was read: ')};
 }
 async function act(id,verb,body){
-  if(verb==='done'&&Object.prototype.hasOwnProperty.call(_taskDeadline,id)) body={...body,expected_deadline:_taskDeadline[id]};
+  if(verb==='done') body={...body,...seenOccurrence(id)};
   try{const r=await fetch('/api/tasks/'+encodeURIComponent(id)+'/'+verb,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
     const j=await r.json();
     toast(j.ok?({done:'\u2713 ',dismiss:'\ud83d\uddd1 ',snooze:'\ud83d\udca4 ',reopen:'\u21a9 '}[verb]+(j.pt_id||id)+' '+(j.message||verb)):('\u2717 '+(j.error||j.message||'failed')));
-    if(j.ok) load(true);
+    load(true);   // after a refusal too: it means the board is out of date
   }catch(e){toast('\u2717 '+e.message);}
 }
 async function setPriority(id,level,ev){
@@ -1660,9 +1670,11 @@ document.addEventListener('keydown',e=>{
    (or its re-rendered twin — cards rebuild every refresh, so refind by selector) */
 let _invoker=null,_invokerSel=null;
 function rememberInvoker(sel){_invoker=document.activeElement;_invokerSel=sel||null;}
+/* a view that is not showing keeps its old rows, so take the visible match */
+function visible(sel){return [...document.querySelectorAll(sel)].find(n=>n.offsetParent!==null);}
 function restoreInvoker(){
   const el=(_invoker&&_invoker.isConnected&&_invoker!==document.body)?_invoker
-    :(_invokerSel?document.querySelector(_invokerSel):null);
+    :(_invokerSel?visible(_invokerSel):null);
   _invoker=null;_invokerSel=null;
   if(el) el.focus({preventScroll:true});
 }
@@ -1688,6 +1700,9 @@ function closePopups(){
   $('#compose').hidden=true;
   _editId=null; _editInitial=null; ++_composeSession; const ch=$('#compose-h'); if(ch) ch.textContent='New task';
   if(wasOpen) restoreInvoker();
+  // catch up on what changed behind the popup, but not under the click that
+  // may have closed it; any load before then clears the flag
+  if(_loadSkipped) setTimeout(()=>{ if(_loadSkipped) load(); },1000);
 }
 function openPriorityMenu(ev,el,id,cur){
   ev.preventDefault();
@@ -1782,11 +1797,36 @@ function confirmDone(id){
   rememberInvoker(`[data-id="${id}"] .btn-done`);
   _popupOpen=true;
   $('#confirm-body').textContent='“'+(_taskTitle[id]||id)+'”';
-  $('#confirm-note').value='';
+  const ok=$('#confirm-ok'), err=$('#confirm-err'), box=$('#confirm-note'), session=_composeSession;
+  box.value=''; err.hidden=true; ok.disabled=box.readOnly=false;
+  let seen=seenOccurrence(id);   // now: a refresh can replace the board behind the dialog
   $('#confirm').hidden=false;
-  $('#confirm-ok').onclick=()=>{ const note=$('#confirm-note').value.trim(); closePopups(); markDone(id,note); };
+  ok.onclick=async()=>{
+    ok.disabled=box.readOnly=true; err.hidden=true;
+    const note=box.value.trim(), {why,moved}=await markDone(id,note,seen);
+    const cancelled=()=>session!==_composeSession;   // closePopups ends the session
+    const loaded=load(!cancelled());
+    if(!why||cancelled()) toast(why?'✗ '+why:'✓ '+id+' done'+(note?' · evidence noted':''));
+    if(cancelled()) return;
+    if(!why){ closePopups(); return; }
+    // Refused: keep the dialog and the evidence typed into it, and say why.
+    // The sidecar relays pt's output; the reason is its first error line.
+    const lines=why.split('\n'), line=lines.find(l=>/^\W*ERROR\s/.test(l))||lines[0];
+    err.textContent=line.replace(/^\W*ERROR\s+/,''); err.hidden=false;
+    box.readOnly=false; box.focus({preventScroll:true});
+    if(moved){
+      // The next click closes the occurrence that is due now, so name it.
+      // After any other failure it keeps the first one: a close whose reply
+      // was lost, or that timed out, may have landed.
+      await loaded;
+      if(cancelled()) return;
+      const now=seenOccurrence(id);
+      if(now.expected_deadline){ seen=now; err.textContent+='. Mark done again closes the one due '+now.expected_deadline.slice(0,10)+'.'; }
+    }
+    ok.disabled=false;
+  };
   $('#confirm-cancel').onclick=closePopups;
-  $('#confirm-ok').focus({preventScroll:true});
+  ok.focus({preventScroll:true});
 }
 /* global dismiss + popover keyboard nav */
 document.addEventListener('keydown',e=>{
@@ -2960,7 +3000,7 @@ function startPoll(){if(!_poll)_poll=setInterval(load,15000);}
 function stopPoll(){if(_poll){clearInterval(_poll);_poll=null;}}
 function startSSE(){
   try{_es=new EventSource('/api/stream');}catch(e){startPoll();return;}
-  _es.addEventListener('change',()=>{if(!_popupOpen)load(true);});
+  _es.addEventListener('change',()=>load(!_popupOpen));
   _es.onopen=()=>{stopPoll();statusLine();};
   _es.onerror=()=>{startPoll();statusLine();};
 }
@@ -3000,6 +3040,8 @@ function statusLine(){
 function renderAll(){
   if(!_lastStats) return;   // nothing fetched yet (boot-time setDomain)
   const keepUuid=selUuid();
+  const held=document.activeElement, {act,w}=held?held.dataset:{}, row=act&&held.closest('[data-id]');
+  const own=`[data-act="${act}"]`+(w?`[data-w="${w}"]`:''), at=row?`[data-id="${CSS.escape(row.dataset.id)}"]`:'';
   const pending=filterDomain(_pendingAll);
   _tasks=pending;
   const scope=$('#board-scope'); scope.hidden=!partialBoard();
@@ -3025,17 +3067,23 @@ function renderAll(){
     const cs=cards(); _sel=cs.findIndex(c=>c.dataset.uuid===keepUuid);
     if(_sel>=0) cs[_sel].classList.add('sel');
   }
+  if(act&&(row||w)&&!held.isConnected){   // rebuilt under the keyboard: stay on the same control
+    const twin=visible(`${at} ${own},${at}${own}`);
+    if(twin) twin.focus({preventScroll:true});
+  }
   statusLine();
 }
 let _lastGood=null;
 async function load(force){
-  if(_popupOpen&&!force) return;   // don't wipe the board while a picker/confirm popup is open
+  _loadSkipped=_popupOpen&&!force;
+  if(_loadSkipped) return;   // don't wipe the board while a picker/confirm popup is open; closePopups catches up
   try{
     const [stats,all,rec,closed]=await Promise.all([
       api('/api/stats'),
       api('/api/tasks?status=pending&limit=5000'),
       api('/api/tasks?status=all&order=created&limit=20'),
       api('/api/closed?limit=100')]);
+    if(_popupOpen&&!force){ _loadSkipped=true; return; }   // one opened meanwhile
     _pendingTotal=Number.isSafeInteger(all.total)?all.total:null;
     _lastStats=stats; _pendingAll=all.tasks; _addedAll=rec.tasks; _closedAll=closed.tasks;
     _recentAll=[..._closedAll,..._addedAll];

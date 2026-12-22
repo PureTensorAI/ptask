@@ -1,6 +1,7 @@
 /* Closure evidence and notes, in a real browser. Driven by notes.sh, which
- * boots a sidecar over a fresh DB with PT-1 "Rotate the backup key" (critical)
- * and PT-2 "Rack fox-n2" (urgent, one note by hal). */
+ * boots a sidecar over a fresh DB with PT-1 "Rotate the backup key" (critical),
+ * PT-2 "Rack fox-n2" (urgent, one note by hal) and PT-3 "Check the backups"
+ * (critical, daily, due 2099-01-01). */
 import { chromium } from '@playwright/test';
 
 const BASE = process.env.BASE;
@@ -38,6 +39,31 @@ await page.waitForSelector('#confirm:not([hidden])');
 if ((await page.inputValue('#confirm-note')) !== '') fail('evidence from the last close leaked into the next');
 await page.click('#confirm-cancel');
 
+// Another surface completes a recurring task while its dialog is open: the
+// close is refused, the evidence stays, and only a second click closes the
+// occurrence that is due now.
+const daily = page.locator('#crit .ccard', { hasText: 'Check the backups' }).first();
+await daily.locator('.btn-done').click();
+await page.waitForSelector('#confirm:not([hidden])');
+await page.fill('#confirm-note', 'restore drill: 3 of 3 files match');
+const elsewhere = await fetch(`${BASE}/api/tasks/PT-3/done`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+if (!elsewhere.ok) fail(`the other surface could not close PT-3: ${elsewhere.status}`);
+const refused = page.waitForResponse((r) => r.url().endsWith('/api/tasks/PT-3/done'));
+await page.click('#confirm-ok');
+if ((await refused).status() !== 422) fail(`stale close answered ${(await refused).status()}, not 422`);
+await page.waitForSelector('#confirm-ok:enabled');
+if (!(await page.isVisible('#confirm-err')) || !/now due 2099-01-02.*closes the one due 2099-01-02/.test(await page.textContent('#confirm-err'))) {
+  fail('the dialog does not say why the close was refused and what the next click does');
+}
+if ((await page.inputValue('#confirm-note')) !== 'restore drill: 3 of 3 files match') fail('the evidence was lost with the refusal');
+if (!/2 Jan/.test(await daily.textContent())) fail('the board still shows the closed occurrence');
+await page.screenshot({ path: `${SHOT_DIR}/notes-refused.png` });
+await page.click('#confirm-ok');
+await page.waitForSelector('#confirm', { state: 'hidden' });
+// The refused POST is the one console error this page may log.
+const refusals = consoleErrors.filter((m) => /422/.test(m)).length;
+if (refusals !== 1) fail(`expected one refused close, saw ${refusals}`);
+
 // The drawer shows the existing trail and adds to it.
 await rack.locator('h3[data-act="drawer"]').click();
 await page.waitForSelector('#drawer.open');
@@ -70,6 +96,7 @@ await page.locator('#d-note-add').scrollIntoViewIfNeeded();
 if (!(await page.isVisible('#d-note-add'))) fail('Add note button not reachable at 390px');
 await page.screenshot({ path: `${SHOT_DIR}/notes-phone.png` });
 
-if (consoleErrors.length) fail('console errors: ' + consoleErrors.join(' | '));
+const unexpected = consoleErrors.filter((m) => !/422/.test(m));
+if (unexpected.length) fail('console errors: ' + unexpected.join(' | '));
 await browser.close();
 if (!process.exitCode) console.log('notes-e2e: browser checks passed');
