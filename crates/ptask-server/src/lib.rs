@@ -3992,6 +3992,33 @@ Don't forget the sourdough.\r\n";
         assert_eq!(third, StatusCode::OK);
     }
 
+    /// The cockpit echoes whatever deadline is stored, so a row from before
+    /// deadlines were validated must close with that echo.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_done_accepts_the_echo_of_a_free_text_deadline() {
+        let db = open_test_db();
+        let new = ptask_core::NewTask::minimal("legacy one-off");
+        let task = ptask_core::tasks::create(&db, new, &EventCtx::test()).unwrap();
+        db.with_conn(|c| {
+            c.execute("UPDATE tasks SET deadline='in two weeks'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let app = router(AppState::new(
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let uri = format!("/api/tasks/{}/done", task.id);
+        let body = serde_json::json!({ "expected_deadline": "in two weeks" });
+        // The row was corrected meanwhile: stale, not malformed.
+        let stale = serde_json::json!({ "expected_deadline": "next month" });
+        let (status, v) = post_json(&app, &uri, &stale).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        let (status, v) = post_json(&app, &uri, &body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+
     /// Cross-origin writes must be rejected even with valid Basic creds —
     /// browsers attach cached credentials cross-origin (CSRF).
     #[tokio::test(flavor = "current_thread")]

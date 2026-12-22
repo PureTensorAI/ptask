@@ -879,7 +879,8 @@ struct DoneArgs {
     lease: Option<String>,
     /// The deadline (occurrence) the caller saw. A recurring task whose
     /// deadline has since moved is refused instead of advancing a second
-    /// time; "" means the task had no deadline. One task only.
+    /// time. For an `every` rule the date is enough; "" means the task had
+    /// no deadline. One task only.
     #[arg(long = "expected-deadline")]
     expected_deadline: Option<String>,
 }

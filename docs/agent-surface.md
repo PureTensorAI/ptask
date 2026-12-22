@@ -70,7 +70,8 @@ commit; a scoring failure does not roll back a successful edit.
   make a retry or a duplicate safe: if the task has moved on, the call errors
   and nothing changes, instead of completing the next occurrence too. The
   dashboard's `POST /api/tasks/{id}/done` takes the same optional
-  `{"expected_deadline": …}` body, and `/sync` `task_done` the same arg.
+  `{"expected_deadline": …}` body (422 when the task has moved on), and
+  `/sync` `task_done` the same arg.
   Completing an already-done task is an error.
 - **task_note** (v3.43.0) — append a note: findings, partial progress, a
   handover. Append-only, attributed to the caller (actor + `source=mcp`);

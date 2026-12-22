@@ -48,7 +48,7 @@ network.
 | `-v`, `--verbose` | show description + UUID |
 | `[filter]` positional | DSL — see [dsl.md](dsl.md) |
 
-### `pt done <query> [...] [-m | --note TEXT] [--claim-next] [--lease D]`
+### `pt done <query> [...] [-m | --note TEXT] [--claim-next] [--lease D] [--expected-deadline D]`
 
 Mark done by `PT-N`, bare integer `42`, or title substring. `--note` journals
 closure evidence (what was done, how it was verified) inside the completion
@@ -71,6 +71,13 @@ still reports those closes; `claimed_next` carries the error and the command
 succeeds. It claims only when every requested close succeeded. `--lease`
 requires `--claim-next`. A keyed `done --claim-next` is a different command
 from a keyed plain `done` under the same key.
+
+`--expected-deadline` (v3.58.8) names the occurrence you saw: the task's
+deadline as you last read it (`""` = it had none; for an `every` rule the date
+is enough). If a recurring task has moved on since, the close is refused
+(exit 1) and nothing changes. One task only. An `every!` rule counts from the
+completion and can be due at the same time again: there only
+`--idempotency-key` makes a repeat safe.
 
 ### `pt note <query> <text…>` (alias `annotate`, v3.43.0)
 

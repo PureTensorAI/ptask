@@ -1032,7 +1032,7 @@ fn act_done_blocking(
     };
     let task = match ptask_core::tasks::expect_deadline(task, body.expected_deadline.as_deref()) {
         Ok(t) => t,
-        Err(e) => return jerr(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => return jerr(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
     };
     match ptask_core::tasks::mark_done_noted(&state.db, &task, body.note.as_deref(), &dash_ctx()) {
         Ok(ptask_core::tasks::DoneOutcome::Completed) => {

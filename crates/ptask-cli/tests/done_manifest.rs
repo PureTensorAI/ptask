@@ -158,6 +158,9 @@ fn done_expected_deadline_advances_a_recurrence_once() {
     pt.ok(&args);
     let second = pt.run(&args);
     assert!(!second.status.success(), "stale occurrence must be refused");
+    // dashboard/server.py (PT_STALE_MARKER) answers 422 by matching this.
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(err.contains(" changed since it was read: "), "{err}");
     let deadline = pt.json(&["show", "PT-1"])["deadline"].to_string();
     assert!(deadline.contains("2099-01-02"), "{deadline}");
 }
@@ -180,4 +183,56 @@ fn keyed_bulk_retry_does_not_reopen_the_fate_of_a_task_closed_elsewhere() {
     pt.ok(&["done", "PT-1"]);
     pt.run(&bulk);
     assert_eq!(pt.json(&["show", "PT-2"])["status"], "dismissed");
+}
+
+#[test]
+fn done_expected_deadline_takes_one_task_only() {
+    // Neither task has a deadline, so "" matches both: only the one-task
+    // guard, not the occurrence check, can refuse this.
+    let pt = setup();
+    let out = pt.run(&["done", "--expected-deadline", "", "PT-1", "PT-2"]);
+    assert!(!out.status.success());
+    assert_eq!(pt.json(&["show", "PT-1"])["status"], "todo");
+    assert_eq!(pt.json(&["show", "PT-2"])["status"], "todo");
+}
+
+#[test]
+fn a_keyed_done_is_bound_to_its_expected_deadline() {
+    let pt = Pt::new();
+    pt.ok(&["add", "Daily report every day", "--deadline", "2099-01-01"]);
+    let key = ["--idempotency-key", "occ", "done", "PT-1"];
+    let first = [&key[..], &["--expected-deadline", "2099-01-01"]].concat();
+    let next = [&key[..], &["--expected-deadline", "2099-01-02"]].concat();
+    pt.ok(&first);
+    assert!(pt.ok(&first).contains("replayed"));
+    // Another occurrence, or none, under the same key is another command.
+    for other in [&next[..], &key[..]] {
+        let out = pt.run(other);
+        assert!(!out.status.success(), "{other:?} replayed");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("idempotency"));
+    }
+    assert_eq!(deadline(&pt, "PT-1"), "2099-01-02");
+}
+
+#[test]
+fn done_accepts_the_date_that_list_shows() {
+    let pt = Pt::new();
+    pt.ok(&["add", "Standup every day at 9am"]);
+    let stored = deadline(&pt, "PT-1");
+    let shown = &stored[..10];
+    assert!(stored.len() > 10, "a timed occurrence: {stored}");
+    assert!(pt.ok(&["list"]).contains(shown));
+    let args = ["done", "--expected-deadline", shown, "PT-1"];
+    pt.ok(&args);
+    let moved = deadline(&pt, "PT-1");
+    assert_ne!(moved, stored);
+    assert!(!pt.run(&args).status.success(), "advanced twice");
+    assert_eq!(deadline(&pt, "PT-1"), moved);
+}
+
+fn deadline(pt: &Pt, id: &str) -> String {
+    pt.json(&["show", id])["deadline"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
