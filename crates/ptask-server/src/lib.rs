@@ -4065,6 +4065,102 @@ Don't forget the sourdough.\r\n";
         assert_eq!((tapped, status(&db).as_str()), (StatusCode::OK, "done"));
     }
 
+    fn recurring_task(db: &Db, title: &str) -> ptask_core::Task {
+        let mut new = ptask_core::NewTask::minimal(title);
+        new.deadline = Some("2026-12-22".into());
+        let ext = ptask_core::tasks::Extensions {
+            recurrence: Some(ptask_core::recurrence::parse("every day").unwrap()),
+            ..Default::default()
+        };
+        ptask_core::tasks::create_with_extensions(db, new, ext, &EventCtx::test()).unwrap()
+    }
+
+    fn deadline_of(db: &Db, uuid: &str) -> Option<String> {
+        ptask_core::tasks::task_by_uuid(db, uuid).unwrap().deadline
+    }
+
+    /// A Done button that outlives its occurrence must not close the next one:
+    /// Telegram keeps the button, so a late or repeated tap arrives with a new
+    /// callback id and the same data.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_done_tap_does_not_close_the_next_occurrence() {
+        let db = open_test_db();
+        let task = recurring_task(&db, "water the plants");
+        let app = router(AppState::new(
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let tap =
+            |data: &str, n: u8| serde_json::json!({ "data": data, "callback_id": n.to_string() });
+        let data = ptask_core::accountability::nudge_buttons_for(&db, &task.id)
+            .unwrap()
+            .into_iter()
+            .find(|(_, d)| d.starts_with("ptdone:"))
+            .unwrap()
+            .1;
+        assert!(data.len() <= 64, "{data} is over Telegram's 64-byte limit");
+
+        let (status, v) = post_json(&app, "/tg/callback", &tap(&data, 1)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let advanced = deadline_of(&db, &task.id);
+        assert_ne!(
+            advanced.as_deref(),
+            Some("2026-12-22"),
+            "first tap did not close"
+        );
+
+        // The same button again, as a new tap: refused, nothing moves.
+        let (status, v) = post_json(&app, "/tg/callback", &tap(&data, 2)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("occurrence"), "{v}");
+        assert_eq!(deadline_of(&db, &task.id), advanced, "a stale tap advanced");
+
+        // Telegram redelivering the very same tap is still an idempotent ok.
+        let (status, v) = post_json(&app, "/tg/callback", &tap(&data, 1)).await;
+        assert_eq!((status, &v["duplicate"]), (StatusCode::OK, &true.into()));
+    }
+
+    /// A button from before the occurrence was pinned cannot say which
+    /// occurrence it showed. For a recurring task that is exactly the stale
+    /// tap, so it is refused; for any other task it keeps working.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unpinned_done_button_is_refused_for_recurring_tasks_only() {
+        let db = open_test_db();
+        let task = recurring_task(&db, "water the plants");
+        let plain = ptask_core::tasks::create(
+            &db,
+            ptask_core::NewTask::minimal("one-off"),
+            &EventCtx::test(),
+        )
+        .unwrap();
+        let app = router(AppState::new(
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let tap =
+            |data: &str, n: u8| serde_json::json!({ "data": data, "callback_id": n.to_string() });
+        let (status, v) = post_json(
+            &app,
+            "/tg/callback",
+            &tap(&format!("ptdone:{}", task.id), 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(deadline_of(&db, &task.id).as_deref(), Some("2026-12-22"));
+
+        let (status, v) = post_json(
+            &app,
+            "/tg/callback",
+            &tap(&format!("ptdone:{}", plain.id), 2),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let done = ptask_core::tasks::task_by_uuid(&db, &plain.id).unwrap();
+        assert_eq!(done.status, "done");
+    }
+
     /// Cross-origin writes must be rejected even with valid Basic creds —
     /// browsers attach cached credentials cross-origin (CSRF).
     #[tokio::test(flavor = "current_thread")]

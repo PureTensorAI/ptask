@@ -546,17 +546,31 @@ pub trait Dispatch: Send + Sync {
 }
 
 /// Inline actions attached to every Telegram nudge: the triage loop's
-/// missing actuator. callback_data is `<verb>:<task_uuid>` (fits Telegram's
-/// 64-byte limit: 9 + 36); the `/tg/callback` server route executes taps.
-pub fn nudge_buttons(task_uuid: &str) -> Vec<(String, String)> {
+/// missing actuator. callback_data is `<verb>:<task_uuid>`; the Done button
+/// of a recurring task also carries the occurrence it was sent for,
+/// `ptdone:<task_uuid>:<token>` (9 + 36 + 1 + 8 = 54 bytes, inside
+/// Telegram's 64-byte limit), so a late or repeated tap cannot close the
+/// next occurrence. The `/tg/callback` server route executes taps.
+pub fn nudge_buttons(task_uuid: &str, occurrence: Option<&str>) -> Vec<(String, String)> {
+    let done = match occurrence {
+        Some(token) => format!("ptdone:{task_uuid}:{token}"),
+        None => format!("ptdone:{task_uuid}"),
+    };
     vec![
-        ("\u{2705} Done".into(), format!("ptdone:{task_uuid}")),
+        ("\u{2705} Done".into(), done),
         (
             "\u{1f4a4} Snooze 3d".into(),
             format!("ptsnooze:{task_uuid}"),
         ),
         ("\u{1f5d1} Dismiss".into(), format!("ptdismiss:{task_uuid}")),
     ]
+}
+
+/// [`nudge_buttons`] for a task as it stands now, pinning the occurrence of a
+/// recurring one.
+pub fn nudge_buttons_for(db: &Db, task_uuid: &str) -> Result<Vec<(String, String)>> {
+    let pin = crate::tasks::current_occurrence_token(db, task_uuid)?;
+    Ok(nudge_buttons(task_uuid, pin.as_deref()))
 }
 
 /// Fold one channel's send result into delivered / not delivered. A channel
@@ -698,7 +712,12 @@ pub async fn run_check_at<D: Dispatch>(
                         let prefix_units = format!("Task #{level}: ").encode_utf16().count();
                         let body = truncate_utf16(&message, TELEGRAM_TEXT_LIMIT - prefix_units);
                         let prefixed = format!("<b>Task #{}:</b> {}", level, html_escape(&body));
-                        let buttons = nudge_buttons(&task.id);
+                        // A recurring task's Done button names the occurrence it
+                        // was sent for. If that cannot be read, send it
+                        // unpinned: the server refuses those for recurring
+                        // tasks rather than guess.
+                        let buttons = nudge_buttons_for(db, &task.id)
+                            .unwrap_or_else(|_| nudge_buttons(&task.id, None));
                         // Reserve the budget slot before sending (refunded on
                         // failure), so a write failure after delivery cannot
                         // let the run exceed the daily budget. The reservation
@@ -832,6 +851,30 @@ pub async fn run_check_at<D: Dispatch>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pinned_done_button_fits_telegrams_callback_limit() {
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let token = crate::tasks::occurrence_token("2026-12-22T09:00:00+00:00");
+        for (_label, data) in nudge_buttons(uuid, Some(&token)) {
+            assert!(data.len() <= 64, "{data} is {} bytes", data.len());
+        }
+        let done = &nudge_buttons(uuid, Some(&token))[0].1;
+        assert_eq!(done, &format!("ptdone:{uuid}:{token}"));
+        // Without an occurrence the button is the form older builds sent.
+        assert_eq!(nudge_buttons(uuid, None)[0].1, format!("ptdone:{uuid}"));
+    }
+
+    #[test]
+    fn occurrence_tokens_tell_days_apart_and_ignore_spelling() {
+        use crate::tasks::occurrence_token as t;
+        assert_ne!(t("2026-12-22"), t("2026-12-23"));
+        assert_ne!(
+            t("2026-12-22T09:00:00+00:00"),
+            t("2026-12-22T10:00:00+00:00")
+        );
+        assert_eq!(t("2026-12-22T09:00:00Z"), t("2026-12-22T09:00:00+00:00"));
+    }
+
     use super::*;
     use crate::event_log::EventCtx;
     use crate::tasks::{Extensions, NewTask, create_with_extensions};

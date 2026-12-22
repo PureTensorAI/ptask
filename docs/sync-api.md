@@ -315,6 +315,16 @@ approval taps get 403.
 {"data": "ptdone:<task-uuid>", "callback_id": "<telegram callback id>"}
 ```
 
+The Done button of a recurring task is `ptdone:<task-uuid>:<occurrence>` (54
+bytes, inside Telegram's 64): the occurrence is an 8-hex token of the deadline
+the reminder was sent for. A tap whose token is not the task's current
+occurrence is refused with 409 and changes nothing, so a late or repeated tap
+cannot close the next occurrence. A `ptdone:<task-uuid>` without a token (a
+button sent by an older build) still closes a non-recurring task, but is
+refused with 409 for a recurring one, because it cannot say which occurrence it
+was for. Snooze and dismiss are unchanged. nexus forwards the callback data
+unchanged.
+
 `PT-N` is accepted in place of the uuid; a bare number or a title is not.
 Verbs: `ptdone` | `ptsnooze` (3 days) | `ptdismiss`. Idempotent per
 `callback_id` (journal uuid `tg-cb:<id>`); duplicate taps return
