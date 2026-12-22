@@ -108,19 +108,38 @@ fn manifest_ids_are_exact_keys_not_user_queries() {
     // A migrated row whose primary key is the bare string "1" must not be
     // re-resolved as the PT-number query "1" (which is another task).
     let pt = setup();
-    let db = ptask_core::Db::open(pt.dir.path().join("tasks.db")).unwrap();
-    db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
-             VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
+    legacy_row(&pt);
     pt.ok(&["--idempotency-key", "close99", "done", "PT-99", "PT-2"]);
     assert_eq!(pt.json(&["show", "PT-1"])["status"], "todo");
     assert_eq!(pt.json(&["show", "PT-99"])["status"], "done");
+}
+
+/// PT-99, stored under the primary key "1".
+fn legacy_row(pt: &Pt) {
+    sql(
+        pt,
+        "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+         VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+    );
+}
+
+#[test]
+fn receipts_and_replays_name_the_legacy_row_they_acted_on() {
+    let pt = setup();
+    legacy_row(&pt);
+    pt.ok(&["edit", "PT-1", "--deadline", "2030-05-05"]);
+    let edit = pt.json(&["edit", "PT-99", "--deadline", "2027-01-01T09:00:00Z"]);
+    let stored = "deadline 2027-01-01T09:00:00+00:00";
+    assert_eq!(edit["edited"][0], stored, "{edit}");
+
+    let note = ["--idempotency-key", "n", "note", "PT-99", "seen"];
+    pt.ok(&note);
+    assert_eq!(pt.json(&note)["pt_id"], "PT-99");
+
+    pt.ok(&["done", "PT-1"]);
+    let next = ["--idempotency-key", "c", "done", "PT-2", "--claim-next"];
+    assert_eq!(pt.json(&next)["claimed_next"]["pt_id"], "PT-99");
+    assert_eq!(pt.json(&next)["claimed_next"]["pt_id"], "PT-99");
 }
 
 #[test]
@@ -235,4 +254,11 @@ fn deadline(pt: &Pt, id: &str) -> String {
         .as_str()
         .unwrap_or_default()
         .to_string()
+}
+
+fn sql(pt: &Pt, stmt: &str) -> usize {
+    ptask_core::Db::open(pt.dir.path().join("tasks.db"))
+        .unwrap()
+        .with_conn(|c| Ok(c.execute(stmt, [])?))
+        .unwrap()
 }

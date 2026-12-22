@@ -546,6 +546,36 @@ fn task_by_uuid_in(conn: &rusqlite::Connection, uuid: &str) -> Result<Task> {
     )?)
 }
 
+/// The task a machine names: a journaled id, a Telegram button, a cockpit
+/// request. The id is matched as stored before anything else, because a
+/// legacy store may hold non-UUID keys: read as a user's query, `1` is PT-1,
+/// another task. `PT-N` works too; a bare number or a title never does.
+pub fn task_by_handle(db: &Db, handle: &str) -> Result<Task> {
+    match task_by_uuid(db, handle) {
+        Err(crate::Error::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {}
+        found => return found,
+    }
+    let handle = handle.trim();
+    let pt_id = handle
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("PT-"));
+    if pt_id || is_uuid(handle) {
+        return resolve_for_lookup(db, handle, true);
+    }
+    Err(crate::Error::Other(format!(
+        "no task with id {}",
+        crate::text::one_line(handle)
+    )))
+}
+
+fn is_uuid(q: &str) -> bool {
+    q.len() == 36
+        && q.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
     let conn = db.get()?;
     let q = query.trim();
@@ -553,14 +583,9 @@ fn resolve_scoped(db: &Db, query: &str, scope: LookupScope) -> Result<Task> {
         return Err(crate::Error::Other("empty task query".into()));
     }
 
-    // Exact task uuid (the /tg/callback + machine-caller path — a uuid must
-    // never fall through to title-substring matching).
-    if q.len() == 36
-        && q.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-    {
+    // Exact task uuid: it must never fall through to title-substring
+    // matching.
+    if is_uuid(q) {
         let row = task_by_uuid_in(&conn, &q.to_ascii_lowercase());
         return match row {
             Ok(t) => Ok(t),
@@ -4247,6 +4272,39 @@ mod tests {
         assert_eq!(now.deadline.as_deref(), Some("2099-01-08"));
         let gated = mark_done(&db, &now, &ctx).unwrap_err();
         assert!(matches!(gated, crate::Error::Blocked(_)), "{gated}");
+    }
+
+    #[test]
+    fn a_machine_handle_is_a_stored_id_before_it_is_a_pt_number() {
+        let (_dir, db) = fresh_db();
+        let first = create(&db, NewTask::minimal("alpha"), &EventCtx::test()).unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+                 VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let found = |handle: &str| task_by_handle(&db, handle).map(|t| t.title);
+        assert_eq!(found("1").unwrap(), "legacy");
+        for handle in [
+            "PT-1",
+            "pt-1",
+            " PT-1 ",
+            &first.id,
+            &first.id.to_uppercase(),
+        ] {
+            assert_eq!(found(handle).unwrap(), "alpha", "{handle}");
+        }
+        // Once that row is gone, "1" is nobody: not PT-1, not a title.
+        delete_task(&db, "1", &EventCtx::test()).unwrap();
+        for handle in ["1", "alpha", "", "PT-7"] {
+            assert!(found(handle).is_err(), "{handle:?}");
+        }
+        let gone = found("ffffffff-ffff-ffff-ffff-ffffffffffff").unwrap_err();
+        assert!(gone.to_string().starts_with("no task with uuid "), "{gone}");
     }
 
     #[test]

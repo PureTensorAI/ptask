@@ -949,7 +949,7 @@ fn api_notes_blocking(state: AppState, headers: HeaderMap, id: String, q: NotesQ
 
 #[allow(clippy::result_large_err)]
 fn resolve_task(state: &AppState, id: &str) -> Result<ptask_core::tasks::Task, Response> {
-    ptask_core::tasks::resolve_for_lookup(&state.db, id, true)
+    ptask_core::tasks::task_by_handle(&state.db, id)
         .map_err(|_| jerr(StatusCode::NOT_FOUND, "task not found"))
 }
 

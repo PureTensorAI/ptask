@@ -1277,7 +1277,7 @@ fn replay_keyed(db: &Db, key: &str, cmd: &Command) -> Result<bool> {
         }
         return Ok(true);
     }
-    let task = tasks::resolve_for_lookup(db, subject, true).ok();
+    let task = tasks::task_by_handle(db, subject).ok();
     let mut out = match &task {
         Some(t) => serde_json::to_value(t)?,
         None => serde_json::json!({ "id": subject }),
@@ -1957,7 +1957,7 @@ fn take_claimed_next(db: &Db, skip: &[String], lease_minutes: Option<i64>) -> Cl
         match ptask_core::event_log::get_by_uuid(db, key) {
             Ok(Some(event)) => {
                 return match event.task_uuid.as_deref() {
-                    Some(id) => match tasks::resolve_for_lookup(db, id, true) {
+                    Some(id) => match tasks::task_by_handle(db, id) {
                         Ok(t) => ClaimedNext::Task {
                             claim: claim_for_reply(db, id),
                             task: Box::new(t),
@@ -2365,7 +2365,7 @@ fn cmd_edit(db: &Db, a: EditArgs) -> Result<()> {
     if has_deadline {
         // Report what was stored (normalised), not the raw input; `--deadline
         // ''` clears too, so an empty date is never reported as set.
-        let stored = tasks::resolve_for_lookup(db, &task.id, true)?.deadline;
+        let stored = tasks::normalized_deadline(a.deadline.as_deref())?;
         parts.push(format!(
             "deadline {}",
             stored.as_deref().unwrap_or("cleared")
@@ -4452,7 +4452,7 @@ fn cmd_review(db: &Db, a: ReviewArgs) -> Result<()> {
             // A refused action (e.g. done on a blocked task) is reported and
             // the sweep continues; it used to end the whole session.
             "d" => {
-                let done = tasks::resolve_for_lookup(db, uuid, true)
+                let done = tasks::task_by_handle(db, uuid)
                     .and_then(|t| tasks::mark_done(db, &t, &task_ctx(uuid)));
                 match done {
                     Ok(tasks::DoneOutcome::Completed) => {

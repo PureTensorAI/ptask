@@ -4019,6 +4019,52 @@ Don't forget the sourdough.\r\n";
         assert_eq!(status, StatusCode::OK, "{v}");
     }
 
+    /// A button or a cockpit request names a task by its stored id. In a
+    /// migrated store that can be `1`, which a user's query reads as PT-1.
+    #[tokio::test(flavor = "current_thread")]
+    async fn machine_callers_reach_the_legacy_row_they_name() {
+        let db = open_test_db();
+        let ctx = EventCtx::test();
+        let other = ptask_core::NewTask::minimal("unrelated");
+        let other = ptask_core::tasks::create(&db, other, &ctx).unwrap();
+        assert_eq!(other.pt_id.as_deref(), Some("PT-1"));
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks(id,pt_id,title,created_at,updated_at)
+                 VALUES('1','PT-99','legacy','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let app = router(AppState::new(
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let note = serde_json::json!({ "text": "seen" });
+        let (status, v) = post_json(&app, "/api/tasks/1/note", &note).await;
+        assert_eq!((status, &v["pt_id"]), (StatusCode::OK, &"PT-99".into()));
+        let (status, v) = post_json(&app, "/api/tasks/PT-1/note", &note).await;
+        assert_eq!((status, &v["pt_id"]), (StatusCode::OK, &"PT-1".into()));
+        let tap =
+            |data: &str, n: u8| serde_json::json!({ "data": data, "callback_id": n.to_string() });
+        let (status, v) = post_json(&app, "/tg/callback", &tap("ptdone:1", 1)).await;
+        assert_eq!((status, &v["pt_id"]), (StatusCode::OK, &"PT-99".into()));
+        // The button outlives its task; it must not turn into PT-1's.
+        ptask_core::tasks::delete_task(&db, "1", &ctx).unwrap();
+        let (status, _) = post_json(&app, "/tg/callback", &tap("ptdone:1", 2)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let status = |db: &Db| {
+            ptask_core::tasks::task_by_uuid(db, &other.id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(&db), "todo");
+        let (tapped, _) = post_json(&app, "/tg/callback", &tap("ptdone:PT-1", 3)).await;
+        assert_eq!((tapped, status(&db).as_str()), (StatusCode::OK, "done"));
+    }
+
     /// Cross-origin writes must be rejected even with valid Basic creds —
     /// browsers attach cached credentials cross-origin (CSRF).
     #[tokio::test(flavor = "current_thread")]

@@ -89,7 +89,7 @@ fn callback_blocking(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}", e)),
     };
 
-    let task = match ptask_core::tasks::resolve_for_lookup(&state.db, uuid, true) {
+    let task = match ptask_core::tasks::task_by_handle(&state.db, uuid) {
         Ok(t) => t,
         Err(_) => return err(StatusCode::NOT_FOUND, "task not found"),
     };
