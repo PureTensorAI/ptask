@@ -405,7 +405,7 @@ fn authorise(chain: &[Record], claim: &Claim) -> Result<()> {
             "row expiry differs from the journaled approval".into(),
         ));
     }
-    if claim.decided_by.is_some_and(|d| d != a.actor) {
+    if claim.decided_by != Some(a.actor.as_str()) {
         return Err(unverified(
             "row approver differs from the journaled approver".into(),
         ));

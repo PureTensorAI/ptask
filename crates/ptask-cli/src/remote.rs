@@ -127,6 +127,7 @@ impl RemoteClient {
     pub fn with_url(base: &str) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build remote client")?;
         let api_token = std::env::var("PTASK_API_TOKEN")
@@ -1216,5 +1217,69 @@ mod tests {
         let calls_v = calls.lock().unwrap();
         let cmd = dispatched(&calls_v, "task_dismiss").expect("task_dismiss dispatched");
         assert_eq!(cmd["args"]["task_uuid"], "uuid-aaaaaaaa");
+    }
+
+    #[test]
+    fn remote_client_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = target_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let target_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"tasks":[]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let location = format!("http://{target_addr}/next");
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut stream, _) = redirector.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        });
+
+        let mut client = RemoteClient::with_url(&format!("http://{redirect_addr}")).unwrap();
+        client.api_token = Some("sentinel-remote-token".into());
+        let res = client.next(5);
+        stop.store(true, Ordering::SeqCst);
+        let _ = redirect_thread.join();
+        let _ = target_thread.join();
+
+        assert!(res.is_err(), "307 redirect must fail closed, got: {res:?}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "RemoteClient must not follow HTTP redirects"
+        );
     }
 }

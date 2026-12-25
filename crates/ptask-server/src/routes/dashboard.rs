@@ -310,16 +310,47 @@ pub fn authed(state: &AppState, headers: &HeaderMap) -> bool {
 /// match the Host we were addressed as. Header-free callers (curl, same-
 /// origin fetches in some browsers) pass.
 fn origin_ok(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first_origin) = origins.next() else {
         return true;
     };
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    // Reject duplicate or non-UTF-8 Origin headers instead of failing open.
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = first_origin.to_str() else {
         return false;
     };
-    origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .is_some_and(|o| o.trim_end_matches('/') == host)
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let (Some(first_host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
+    let Ok(host) = first_host.to_str() else {
+        return false;
+    };
+    let rest = if origin
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &origin[7..]
+    } else if origin
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &origin[8..]
+    } else {
+        return false;
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\'])
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host)
 }
 
 fn need_auth() -> Response {
@@ -2216,6 +2247,79 @@ mod tests {
             "https://cc.puretensor.ai\r\nx-frame-options: ALLOWALL",
         ] {
             assert_eq!(valid_frame_ancestor(invalid), None, "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn origin_ok_fails_closed_on_malformed_duplicate_or_mismatched_origin() {
+        use axum::http::{HeaderValue, header};
+
+        // Header-free CLI/curl callers pass.
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::HOST,
+            HeaderValue::from_static("cockpit.example.org"),
+        );
+        assert!(super::origin_ok(&h));
+
+        // Non-UTF-8 Origin header is present and malformed -> must fail closed.
+        let mut bad_utf8 = HeaderMap::new();
+        bad_utf8.insert(
+            header::HOST,
+            HeaderValue::from_static("cockpit.example.org"),
+        );
+        bad_utf8.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(b"https://evil.\xff.example").unwrap(),
+        );
+        assert!(
+            !super::origin_ok(&bad_utf8),
+            "non-UTF-8 Origin header must be rejected"
+        );
+
+        // Duplicate Origin headers -> must fail closed even if the first matches.
+        let mut dup = HeaderMap::new();
+        dup.insert(
+            header::HOST,
+            HeaderValue::from_static("cockpit.example.org"),
+        );
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://cockpit.example.org"),
+        );
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(
+            !super::origin_ok(&dup),
+            "duplicate Origin headers must be rejected"
+        );
+
+        // Case-insensitive host match succeeds; cross-origin/userinfo/path rejected.
+        let mut ci = HeaderMap::new();
+        ci.insert(
+            header::HOST,
+            HeaderValue::from_static("cockpit.example.org:9510"),
+        );
+        ci.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://Cockpit.Example.Org:9510"),
+        );
+        assert!(super::origin_ok(&ci));
+
+        for bad in [
+            "https://cockpit.example.org:9510/path",
+            "https://cockpit.example.org:9510@evil.example",
+            "null",
+        ] {
+            let mut m = HeaderMap::new();
+            m.insert(
+                header::HOST,
+                HeaderValue::from_static("cockpit.example.org:9510"),
+            );
+            m.insert(header::ORIGIN, HeaderValue::from_str(bad).unwrap());
+            assert!(!super::origin_ok(&m), "accepted bad Origin {bad:?}");
         }
     }
 }

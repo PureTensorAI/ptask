@@ -577,6 +577,19 @@ class RestoreDrillTests(unittest.TestCase):
             self.assertIn("ConnectTimeout=15", c)
             self.assertIn("BatchMode=yes", c)
 
+    def test_offsite_malicious_filename_cannot_execute_commands_on_nearby(self):
+        self.healthy_backups()
+        pwn_marker = self.sb.home / "pwned_on_nearby"
+        evil = self.dr / "ptask-tasks-2026-10-05'$(cd;touch pwned_on_nearby)'.db"
+        self.snapshot_live(evil)
+        r = self.drill()
+        self.assertNotEqual(r.returncode, 0, "unsafe offsite filename must fail the drill")
+        self.assertFalse(
+            pwn_marker.exists(),
+            "malicious offsite backup filename executed a command via ssh on nearby host",
+        )
+        self.assertIn("unsafe", r.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

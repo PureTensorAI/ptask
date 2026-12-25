@@ -252,13 +252,29 @@ PY
     say "litestream ok (restored $count tasks, live $live_count; settled tasks match)"
 }
 
+# Validate a remote nightly path returned by ls before interpolating it into
+# subsequent remote shell commands (including cross-host checks on REMOTE).
+valid_nightly_path() {
+    local dir=$1 path=$2 name
+    [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]] || return 1
+    [[ "$path" != *$'\n'* ]] || return 1
+    name=$(basename -- "$path")
+    [[ "$name" =~ ^ptask-tasks-[A-Za-z0-9._-]+\.db$ ]] || return 1
+    [[ "$name" != *..* ]] || return 1
+    [[ "$path" == "${dir%/}/$name" ]] || return 1
+}
+
 # ---- 2. Nearby nightly freshness, size, integrity, content ---------------
 check_nightly() {
     local host="${REMOTE%%:*}" dir="${REMOTE#*:}" latest age_h bytes ic count
+    [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]] \
+        || { fail "refusing unsafe nearby backup directory: $dir"; return 1; }
     latest=$(rssh "$host" \
         "ls -1t '$dir'/ptask-tasks-*.db 2>/dev/null | head -1") \
         || { fail "cannot list nightlies at $REMOTE"; return 1; }
     [ -n "$latest" ] || { fail "no nightly backups found at $REMOTE"; return 1; }
+    valid_nightly_path "$dir" "$latest" \
+        || { fail "refusing unsafe nearby nightly filename on $host: $latest"; return 1; }
     age_h=$(rssh "$host" \
         "echo \$(( ( \$(date +%s) - \$(stat -c %Y '$latest') ) / 3600 ))") \
         || { fail "cannot stat $latest on $host"; return 1; }
@@ -281,10 +297,14 @@ check_nightly() {
 # ---- 3. Off-site freshness + size ------------------------------------------
 check_offsite() {
     local host="${OFFSITE%%:*}" dir="${OFFSITE#*:}" latest age_size age_h bytes
+    [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]] \
+        || { fail "refusing unsafe off-site backup directory: $dir"; return 1; }
     latest=$(rssh "$host" \
         "ls -1t '$dir'/ptask-tasks-*.db 2>/dev/null | head -1") \
         || { fail "cannot list off-site backups at $OFFSITE"; return 1; }
     [ -n "$latest" ] || { fail "no off-site backups found at $OFFSITE"; return 1; }
+    valid_nightly_path "$dir" "$latest" \
+        || { fail "refusing unsafe off-site backup filename on $host: $latest"; return 1; }
     age_size=$(rssh "$host" \
         "echo \$(( ( \$(date +%s) - \$(stat -c %Y '$latest') ) / 3600 )) \$(stat -c %s '$latest')") \
         || { fail "cannot stat $latest on $host"; return 1; }

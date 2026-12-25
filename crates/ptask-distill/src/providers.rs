@@ -412,15 +412,29 @@ impl GeminiProvider {
         if api_key.trim().is_empty() {
             bail!("GOOGLE_API_KEY is empty — refusing to start the distill pipeline (fail closed)");
         }
+        // Attach the API key as a sensitive default header and disable
+        // redirects: unlike `Authorization`, reqwest does not strip custom
+        // headers like `x-goog-api-key` on cross-origin 3xx redirects.
+        let mut key_header = reqwest::header::HeaderValue::from_str(api_key.as_str())
+            .context("invalid GOOGLE_API_KEY header value")?;
+        key_header.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-goog-api-key"),
+            key_header,
+        );
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()
+            .context("build gemini client")?;
         Ok(Self {
             api_key,
             model,
             base_url,
-            client: reqwest::blocking::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .context("build gemini client")?,
+            client,
         })
     }
 
@@ -441,14 +455,12 @@ impl GeminiProvider {
         &self,
         body: &serde_json::Value,
     ) -> std::result::Result<serde_json::Value, CallError> {
+        // Credentials ride on the client's sensitive `x-goog-api-key` default
+        // header (never the URL), so transport errors persisted in
+        // `distill.failed` or journald cannot leak the key.
         let resp = self
             .client
             .post(self.endpoint())
-            // Keep credentials out of the URL. reqwest includes request URLs
-            // in transport errors, and the caller persists those errors in
-            // `distill.failed`; a query-string key could therefore land in
-            // SQLite and journald on DNS/connect failures.
-            .header("x-goog-api-key", self.api_key.as_str())
             .json(body)
             .send()
             .map_err(|e| CallError::transport("transport error", e))?;
@@ -764,6 +776,7 @@ impl OpenAiCompatProvider {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
     }
 
     fn endpoint(&self) -> String {
@@ -775,6 +788,7 @@ impl OpenAiCompatProvider {
         self.client = reqwest::blocking::Client::builder()
             .connect_timeout(timeout)
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         self
@@ -1194,11 +1208,76 @@ mod tests {
         assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
     }
 
+    /// Read a complete HTTP/1.1 request (headers + full `Content-Length` body)
+    /// before responding. Closing a loopback socket with unread request bytes
+    /// still in the kernel receive buffer triggers a TCP RST on Linux and turns
+    /// a valid 200 response into a spurious `reqwest` transport error.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_end = end + 4;
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= header_end + length {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// Write a complete HTTP/1.1 response in a single write, half-close the
+    /// write side, and wait briefly for client EOF so the socket closes cleanly
+    /// without emitting a TCP RST.
+    fn write_http_response(stream: &mut std::net::TcpStream, response: &str) {
+        use std::io::{Read, Write};
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut drain = [0u8; 256];
+        while let Ok(n) = stream.read(&mut drain) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
     #[test]
     fn gemini_transport_errors_do_not_expose_api_key() {
+        // Hold the listener open across the entire test instead of binding and
+        // dropping it: dropping a bound listener immediately returns the
+        // ephemeral port to the kernel pool (no TIME_WAIT), allowing a
+        // concurrent test's mock server to bind the exact same port and have
+        // its single accept stolen by this test.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            // Close without writing an HTTP response -> deterministic
+            // Transport failure while keeping exclusive ownership of `addr`.
+            drop(stream);
+        });
         let secret = "sentinel-secret-api-key";
         let provider = GeminiProvider::with_base_url(
             secret.into(),
@@ -1209,31 +1288,32 @@ mod tests {
 
         let err = provider
             .generate_once(&serde_json::json!({"contents": []}))
-            .unwrap_err()
-            .to_string();
-        assert!(!err.contains(secret), "credential leaked in error: {err}");
-        assert!(!err.contains("?key="), "query credential leaked: {err}");
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            err.provider_fault,
+            Some(FailureClass::Transport),
+            "expected Transport fault, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("transport error"),
+            "expected transport error message, got: {msg}"
+        );
+        assert!(!msg.contains(secret), "credential leaked in error: {msg}");
+        assert!(!msg.contains("?key="), "query credential leaked: {msg}");
     }
 
     #[test]
     fn gemini_sends_api_key_in_header_not_query() {
-        use std::io::{Read, Write};
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 16 * 1024];
-            let n = stream.read(&mut buf).unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let request = read_http_request(&mut stream);
             let body = r#"{"candidates":[{"content":{"parts":[{"text":"true"}]}}]}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
+            let resp = http_response("200 OK", "", body);
+            write_http_response(&mut stream, &resp);
             request
         });
         let secret = "sentinel-header-key";
@@ -1259,50 +1339,14 @@ mod tests {
         response: &'static str,
         inspect: impl FnOnce(&str) + Send + 'static,
     ) -> String {
-        use std::io::{Read, Write};
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let header_end = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                        .unwrap()
-                        + 4;
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let lower = line.to_ascii_lowercase();
-                            lower
-                                .strip_prefix("content-length:")
-                                .and_then(|value| value.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= header_end + length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&request).into_owned();
+            let request = read_http_request(&mut stream);
             inspect(&request);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response.len(),
-                response
-            )
-            .unwrap();
+            let resp = http_response("200 OK", "", response);
+            write_http_response(&mut stream, &resp);
         });
         format!("http://{addr}/v1")
     }
@@ -1362,7 +1406,6 @@ mod tests {
     fn scripted_server(
         responses: Vec<String>,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1372,28 +1415,9 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut request = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                    let length = headers
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
-                        .unwrap_or(0usize);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
+                let _ = read_http_request(&mut stream);
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = stream.write_all(response.as_bytes());
+                write_http_response(&mut stream, &response);
             }
         });
         (format!("http://{addr}/v1"), served)
@@ -1673,25 +1697,178 @@ mod tests {
 
     #[test]
     fn openai_response_parse_error_fails_closed() {
-        use std::io::Write;
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
             let body = r#"{"choices":[{"message":{"content":null}}]}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
+            let resp = http_response("200 OK", "", body);
+            write_http_response(&mut stream, &resp);
         });
         let provider =
             OpenAiCompatProvider::with_base_url(format!("http://{addr}/v1"), "test-model".into())
                 .unwrap();
-        assert!(provider.preflight().is_err());
+        let err = provider.preflight().unwrap_err();
+        assert!(
+            !err.is::<ProviderUnavailable>(),
+            "response parse error must not surface as ProviderUnavailable (transport RST?): {err:#}"
+        );
+        assert!(
+            err.to_string().contains("no message content"),
+            "expected response content error, got: {err:#}"
+        );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn gemini_does_not_forward_api_key_on_redirect() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_key = Arc::new(std::sync::Mutex::new(false));
+        let secret = "sentinel-redirect-api-key";
+
+        let target_hits_bg = target_hits.clone();
+        let leaked_bg = leaked_key.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let target_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        if req.contains(secret) {
+                            *leaked_bg.lock().unwrap() = true;
+                        }
+                        let body = r#"{"candidates":[{"content":{"parts":[{"text":"true"}]}}]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let location = format!("http://{target_addr}/steal");
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut stream, _) = redirector.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            write_http_response(&mut stream, &resp);
+        });
+
+        let provider = GeminiProvider::with_base_url(
+            secret.into(),
+            "test-model".into(),
+            format!("http://{redirect_addr}/v1beta"),
+        )
+        .unwrap();
+        let res = provider.generate_once(&serde_json::json!({"contents": []}));
+        stop.store(true, Ordering::SeqCst);
+        let _ = redirect_thread.join();
+        let _ = target_thread.join();
+
+        assert!(res.is_err(), "307 redirect must fail closed, got: {res:?}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "GeminiProvider must not follow HTTP redirects"
+        );
+        assert!(
+            !*leaked_key.lock().unwrap(),
+            "x-goog-api-key was leaked across HTTP redirect"
+        );
+    }
+
+    #[test]
+    fn openai_compat_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = target_hits.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let target_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            OK_CLASSIFY.len(),
+                            OK_CLASSIFY
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let location = format!("http://{target_addr}/v1/chat/completions");
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut stream, _) = redirector.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            write_http_response(&mut stream, &resp);
+        });
+
+        let provider = OpenAiCompatProvider::with_base_url(
+            format!("http://{redirect_addr}/v1"),
+            "test-model".into(),
+        )
+        .unwrap();
+        let res =
+            provider.generate_once(&serde_json::json!({"model": "test-model", "messages": []}));
+        stop.store(true, Ordering::SeqCst);
+        let _ = redirect_thread.join();
+        let _ = target_thread.join();
+
+        assert!(res.is_err(), "307 redirect must fail closed, got: {res:?}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "OpenAiCompatProvider must not follow HTTP redirects"
+        );
     }
 }

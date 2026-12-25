@@ -43,6 +43,7 @@ fn http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client construction cannot fail with static config")
     })
@@ -341,5 +342,79 @@ async fn dispatch(db: &Db, cfg: &WebhookConfig, e: &OutboundEvent) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn outbound_webhook_does_not_follow_redirects() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_sig = Arc::new(AtomicBool::new(false));
+        let target_hits_bg = target_hits.clone();
+        let leaked_bg = leaked_sig.clone();
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if req.contains("x-ptask-signature:") {
+                    leaked_bg.store(true, Ordering::SeqCst);
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let location = format!("http://{target_addr}/steal");
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirector.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("webhooks.db")).unwrap();
+        let cfg = WebhookConfig {
+            outbound_urls: vec![format!("http://{redirect_addr}/hook")],
+            outbound_secret: "sentinel-webhook-secret".into(),
+            ..WebhookConfig::default()
+        };
+        let ev = OutboundEvent {
+            event_type: "task.created".into(),
+            task_uuid: Some("uuid-1".into()),
+            payload: serde_json::json!({"title": "private"}),
+            event_uuid: None,
+        };
+        dispatch(&db, &cfg, &ev).await;
+        let _ = redirect_task.await;
+        target_task.abort();
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "outbound webhook must not follow HTTP redirects"
+        );
+        assert!(
+            !leaked_sig.load(Ordering::SeqCst),
+            "X-PTask-Signature was forwarded across redirect"
+        );
     }
 }
