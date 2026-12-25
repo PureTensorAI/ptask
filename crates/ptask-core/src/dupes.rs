@@ -430,6 +430,44 @@ fn json_str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// True if `target` is an ancestor of `start` along `tasks.parent_uuid` or
+/// `task_links` (`kind = 'subtask_of'`). Bounded by a visited set so even a
+/// pre-existing cycle terminates.
+fn subtask_ancestor_reaches(tx: &rusqlite::Connection, start: &str, target: &str) -> Result<bool> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![start.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let parent: Option<String> = tx
+            .query_row("SELECT parent_uuid FROM tasks WHERE id=?1", [&cur], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        if let Some(p) = parent {
+            if p == target {
+                return Ok(true);
+            }
+            stack.push(p);
+        }
+        let mut stmt = tx.prepare_cached(
+            "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='subtask_of'",
+        )?;
+        let linked: Vec<String> = stmt
+            .query_map([&cur], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for p in linked {
+            if p == target {
+                return Ok(true);
+            }
+            stack.push(p);
+        }
+    }
+    Ok(false)
+}
+
 /// Is `target` reachable from `start` along depends_on edges?
 fn reaches(tx: &rusqlite::Transaction<'_>, start: &str, target: &str) -> Result<bool> {
     Ok(tx.query_row(
@@ -724,6 +762,18 @@ pub fn merge(
         if added == 1 {
             discovered_from_added.push(pt_handle(&tx, to)?);
         }
+    }
+
+    // Refuse merging a parent/ancestor into one of its own subtasks (direct or
+    // transitive): reparenting `dup`'s children under `canon` would either
+    // close a parent_uuid/subtask_of cycle or leave `canon` parented to the
+    // dismissed duplicate.
+    if subtask_ancestor_reaches(&tx, &canon.id, &dup.id)? {
+        return Err(Error::Other(format!(
+            "cannot merge {} into its own subtask {}: detach the subtask relationship first (or merge the other way); nothing was merged",
+            handle(&dup),
+            handle(&canon)
+        )));
     }
 
     let mut children: BTreeSet<String> = BTreeSet::new();
@@ -1119,19 +1169,33 @@ pub(crate) fn unmerge_if_needed(
             let Some(child) = resolve_handle(tx, &handle)? else {
                 continue;
             };
-            tx.execute(
+            let moved = tx.execute(
                 "UPDATE tasks SET parent_uuid=?1 WHERE id=?2 AND parent_uuid=?3",
                 params![duplicate_uuid, child, canon],
             )?;
-            tx.execute(
-                "DELETE FROM task_links WHERE from_uuid=?1 AND to_uuid=?2 AND kind='subtask_of'",
-                params![child, canon],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
-                 VALUES (?1, ?2, 'subtask_of', ?3)",
-                params![child, duplicate_uuid, now],
-            )?;
+            let current_parent: Option<String> = tx
+                .query_row("SELECT parent_uuid FROM tasks WHERE id=?1", [&child], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            // Only restore the subtask_of link when this unmerge actually moved
+            // parent_uuid back (or for link-only legacy rows with NULL
+            // parent_uuid whose canon link is still present). If the child was
+            // reparented elsewhere after the merge, keep its current link intact.
+            if moved == 1 || current_parent.is_none() {
+                let unlinked = tx.execute(
+                    "DELETE FROM task_links WHERE from_uuid=?1 AND to_uuid=?2 AND kind='subtask_of'",
+                    params![child, canon],
+                )?;
+                if moved == 1 || unlinked == 1 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
+                         VALUES (?1, ?2, 'subtask_of', ?3)",
+                        params![child, duplicate_uuid, now],
+                    )?;
+                }
+            }
         }
         // An unchecked carried criterion goes back with the duplicate,
         // which kept its own copy. A check recorded on the canonical is
@@ -1602,6 +1666,121 @@ mod tests {
         assert!(
             on_dup.iter().any(|c| c.text == "tape labelled" && !c.done),
             "{on_dup:?}"
+        );
+    }
+
+    #[test]
+    fn merge_refuses_merging_parent_into_descendant_subtask() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let root_task = add(&db, "Parent rollout");
+        let mid = add(&db, "Mid step");
+        let leaf = add(&db, "Leaf subtask");
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE tasks SET parent_uuid=?1 WHERE id=?2",
+                params![root_task.id, mid.id],
+            )?;
+            c.execute(
+                "UPDATE tasks SET parent_uuid=?1 WHERE id=?2",
+                params![mid.id, leaf.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![mid.id, root_task.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![leaf.id, mid.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = merge(&db, &root_task.id, &leaf.id, None, &ctx)
+            .expect_err("merging parent into grandchild must fail instead of creating a cycle");
+        assert!(
+            err.to_string().to_lowercase().contains("subtask"),
+            "unexpected error: {err}"
+        );
+        // Direct parent -> direct child must also be refused rather than leaving
+        // the canonical child pointing at the dismissed duplicate parent.
+        let err_direct = merge(&db, &root_task.id, &mid.id, None, &ctx)
+            .expect_err("merging parent into its direct subtask must be refused");
+        assert!(
+            err_direct.to_string().to_lowercase().contains("subtask"),
+            "unexpected error: {err_direct}"
+        );
+    }
+
+    #[test]
+    fn unmerge_does_not_desync_subtask_of_link_when_child_was_reparented() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let canon = add(&db, "Canonical task");
+        let dup = add(&db, "Duplicate task");
+        let child = add(&db, "Subtask");
+        let other = add(&db, "Other parent");
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE tasks SET parent_uuid=?1 WHERE id=?2",
+                params![dup.id, child.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![child.id, dup.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        merge(&db, &dup.id, &canon.id, None, &ctx).unwrap();
+
+        // After the merge, reparent `child` to `other`.
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE tasks SET parent_uuid=?1 WHERE id=?2",
+                params![other.id, child.id],
+            )?;
+            c.execute(
+                "DELETE FROM task_links WHERE from_uuid=?1 AND kind='subtask_of'",
+                [&child.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:01+00:00')",
+                params![child.id, other.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        tasks::undo_last(&db, &ctx).unwrap();
+
+        let (parent_uuid, link_targets): (Option<String>, Vec<String>) = db
+            .with_conn(|c| {
+                let p: Option<String> = c.query_row(
+                    "SELECT parent_uuid FROM tasks WHERE id=?1",
+                    [&child.id],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = c.prepare(
+                    "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='subtask_of'",
+                )?;
+                let targets: Vec<String> = stmt
+                    .query_map([&child.id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                Ok((p, targets))
+            })
+            .unwrap();
+        assert_eq!(parent_uuid.as_deref(), Some(other.id.as_str()));
+        assert_eq!(
+            link_targets,
+            vec![other.id.clone()],
+            "unmerge must not attach a second subtask_of link back to the reopened duplicate"
         );
     }
 }

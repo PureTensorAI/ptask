@@ -110,6 +110,10 @@ rscp() { timeout -k 10 "$XFER_TIMEOUT" scp -q "${SSH_OPTS[@]}" "$@"; }
 upload_leg() {
     local label=$1 target=$2
     local host="${target%%:*}" dir="${target#*:}" retained
+    if ! [[ "$dir" != *"'"* && "$dir" != *$'\n'* ]]; then
+        echo "ptask-backup: $label refusing unsafe remote directory: $dir" >&2
+        return 1
+    fi
     local final="$dir/ptask-tasks-$DATE.db"
     rssh "$host" "mkdir -p '$dir'" || return 1
     # Per-process name: an overlapping manual run can't rename this run's

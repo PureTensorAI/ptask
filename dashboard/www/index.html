@@ -1371,7 +1371,7 @@ function tick(){
 setInterval(tick,1000);
 
 /* ---- helpers ---- */
-const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function dueChip(t){
   if(t.deadline_date==null) return '';
   const d=t.days_until;
@@ -1421,7 +1421,7 @@ function relTime(iso){
 }
 /* priority chip — click opens the direct severity picker (jump to any P5…P1). */
 function ptrigger(t){
-  const p=t.priority, id=(t.pt_id||t.id);
+  const p=PNAME[t.priority]?t.priority:3, id=esc(t.pt_id||t.id);
   return `<button class="pchip p${p}" aria-label="P${p} ${PNAME[p].toLowerCase()}, change priority" aria-haspopup="menu" data-act="prio" data-id="${id}" data-p="${p}" title="priority P${p} ${PNAME[p]} — click to change">${icon('signal')}P${p}</button>`;
 }
 async function api(p){
@@ -1706,7 +1706,7 @@ function closePopups(){
 }
 function openPriorityMenu(ev,el,id,cur){
   ev.preventDefault();
-  rememberInvoker(`[data-act="prio"][data-id="${id}"]`);
+  rememberInvoker(`[data-act="prio"][data-id="${(globalThis.CSS&&CSS.escape?CSS.escape(String(id)):String(id).replace(/["\\]/g,"\\$&"))}"]`);
   _popupOpen=true; _pmId=id; _pmCur=cur;
   const pm=$('#pmenu');
   pm.setAttribute('aria-label','Set task priority');   // shared popover, retitled per use
@@ -1740,7 +1740,7 @@ function openFluxMenu(ev,el){
     if(_lastStats) renderChips(_lastStats);
     el=fluxCell()||el;
   }
-  rememberInvoker(`[data-act="flux"][data-w="${_fluxWin}"]`);
+  rememberInvoker(`[data-act="flux"][data-w="${(globalThis.CSS&&CSS.escape?CSS.escape(String(_fluxWin)):String(_fluxWin).replace(/["\\]/g,"\\$&"))}"]`);
   _popupOpen=true; _pmId=null; _pmCur=null;
   const wins=(_lastStats&&_lastStats.flux&&_lastStats.flux.windows)||['30m','1h','6h','24h','7d'];
   const bw=(_lastStats&&_lastStats.flux&&_lastStats.flux.by_window)||{};
@@ -1794,7 +1794,7 @@ function pickFlux(w){
   const nb=fluxCell(); if(nb) nb.focus({preventScroll:true});
 }
 function confirmDone(id){
-  rememberInvoker(`[data-id="${id}"] .btn-done`);
+  rememberInvoker(`[data-id="${(globalThis.CSS&&CSS.escape?CSS.escape(String(id)):String(id).replace(/["\\]/g,"\\$&"))}"] .btn-done`);
   _popupOpen=true;
   $('#confirm-body').textContent='“'+(_taskTitle[id]||id)+'”';
   const ok=$('#confirm-ok'), err=$('#confirm-err'), box=$('#confirm-note'), session=_composeSession;
@@ -2379,7 +2379,7 @@ function renderQueue(){
 }
 function openTaskMenu(el,id){
   const pm=$('#pmenu');
-  rememberInvoker(`[data-id="${id}"] .more`);
+  rememberInvoker(`[data-id="${(globalThis.CSS&&CSS.escape?CSS.escape(String(id)):String(id).replace(/["\\]/g,"\\$&"))}"] .more`);
   _popupOpen=true;
   pm.setAttribute('aria-label','Task actions');
   pm.innerHTML=[['edit','Edit task','edit'],['snooze','Snooze 3 days','clock'],['week','Snooze 7 days','calendar'],['dismiss','Dismiss task','trash']]
@@ -2433,10 +2433,11 @@ function renderRecent(tasks){
     const instant=when?new Date(when):null;
     const stamp=instant&&Number.isFinite(instant.getTime())?instant.toISOString().slice(0,19).replace('T',' ')+' UTC':null;
     const unknown=closed?'closure time unknown':'creation time unknown';
-    const timeHtml=stamp?(closed?`<time datetime="${esc(when)}"><b>${stamp.slice(11,19)}</b><small>${stamp.slice(0,10)}</small></time>`:relTime(when)):'time unknown';
-    return `<div class="rrow${open?'':' closed'}" data-id="${t.pt_id||t.id}" data-uuid="${t.id}">
+    const timeHtml=stamp?(closed?`<time datetime="${esc(when)}"><b>${stamp.slice(11,19)}</b><small>${stamp.slice(0,10)}</small></time>`:esc(relTime(when))):'time unknown';
+    const rp=(Number.isInteger(t.priority)&&t.priority>=1&&t.priority<=5)?t.priority:3;
+    return `<div class="rrow${open?'':' closed'}" data-id="${esc(t.pt_id||t.id)}" data-uuid="${esc(t.id)}">
       <span class="when" title="${stamp?(closed?'closed ':'created ')+esc(stamp):unknown}" aria-label="${stamp?(closed?'closed ':'created ')+esc(stamp):unknown}">${timeHtml}</span>
-      ${open?ptrigger(t):`<span class="pbadge p${t.priority}">P${t.priority}</span>`}
+      ${open?ptrigger(t):`<span class="pbadge p${rp}">P${rp}</span>`}
       <span class="tt" role="button" tabindex="0" data-act="drawer">${esc(t.title)}</span>
       ${originTag(t)}${open?domainTag(t):''}
       ${open?`<button class="btn-done" title="mark done" aria-label="mark done" data-act="done"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg></button>`
@@ -2462,7 +2463,7 @@ function renderLanes(tasks){
     return `<div class="lane l${p}">
       <div class="lane-h"><span class="lbl">P${p} ${PNAME[p]}</span><span class="n">${n}</span></div>
       <div class="lane-body" data-p="${p}" role="group" aria-label="P${p} ${PNAME[p]} — ${n} task${n===1?'':'s'}">
-      ${n===0?'<div class="ph">none</div>':''}${list.map(t=>`<div class="tcard" data-id="${t.pt_id||t.id}" data-uuid="${t.id}">
+      ${n===0?'<div class="ph">none</div>':''}${list.map(t=>`<div class="tcard" data-id="${esc(t.pt_id||t.id)}" data-uuid="${esc(t.id)}">
         <div class="tt" style="cursor:pointer" role="button" tabindex="0" data-act="drawer">${esc(t.title)}</div>
         <div class="tm"><span class="tmm"><span class="score">${t.priority_score.toFixed(2)}</span>${dueChip(t)}
         ${ptrigger(t)}${originTag(t)}${domainTag(t)}</span>
@@ -2500,9 +2501,9 @@ function renderTimeline(items){
   const xpct=d=>((d-lo)/(hi-lo))*100;
   let html=`<div class="tl-now" style="left:${xpct(0)}%"></div>`;
   items.forEach(i=>{
-    const x=xpct(i.days_until), col=PCOL[i.priority];
-    html+=`<span class="tl-pt" role="button" tabindex="0" data-act="drawer" data-uuid="${i.id}" style="left:${x}%;background:${col}"`+
-      ` title="${esc(i.title)} · ${i.deadline_date}" aria-label="${esc(i.title)}, due ${i.deadline_date} — open detail"></span>`;
+    const x=xpct(i.days_until), col=PCOL[i.priority]||PCOL[3];
+    html+=`<span class="tl-pt" role="button" tabindex="0" data-act="drawer" data-uuid="${esc(i.id)}" style="left:${x}%;background:${col}"`+
+      ` title="${esc(i.title)} · ${esc(i.deadline_date)}" aria-label="${esc(i.title)}, due ${esc(i.deadline_date)} — open detail"></span>`;
   });
   /* one label per cluster of nearby points — per-point labels collided and
      merged into unreadable strings whenever dates landed close together */
@@ -2516,7 +2517,7 @@ function renderTimeline(items){
   clusters.forEach((c,ix)=>{
     const x=(c.x0+c.x1)/2, uniq=[...new Set(c.ds)];
     const lbl=uniq[0].slice(5)+(uniq.length>1?` +${uniq.length-1}`:(c.ds.length>1?` ×${c.ds.length}`:''));
-    html+=`<div class="tl-lab ${ix%2?'bot':'top'}" style="left:${x}%">${lbl}</div>`;
+    html+=`<div class="tl-lab ${ix%2?'bot':'top'}" style="left:${x}%">${esc(lbl)}</div>`;
   });
   $('#tltrack').innerHTML=html;
 }
@@ -2820,7 +2821,7 @@ function renderReview(){
   const stale=[..._tasks].filter(t=>t.age_days!=null).sort((a,b)=>b.age_days-a.age_days).slice(0,12);
   $('#rv-ct').textContent=stale.length+' tasks, oldest first';
   if(!stale.length){$('#review-list').innerHTML='<div class="ph">nothing pending to review'+inDom()+loadedScope()+'</div>';return;}
-  $('#review-list').innerHTML=stale.map(t=>`<div class="tcard" data-id="${t.pt_id||t.id}" data-uuid="${t.id}" style="margin-bottom:10px">
+  $('#review-list').innerHTML=stale.map(t=>`<div class="tcard" data-id="${esc(t.pt_id||t.id)}" data-uuid="${esc(t.id)}" style="margin-bottom:10px">
     <div class="tt" style="cursor:pointer" role="button" tabindex="0" data-act="drawer">${esc(t.title)}</div>
     <div class="tm"><span class="tmm">${ptrigger(t)}${originTag(t)}${domainTag(t)}<span class="age">${Math.round(t.age_days)}d old</span>${dueChip(t)}
       <span class="score">${(t.priority_score||0).toFixed(2)}</span></span>
@@ -2838,7 +2839,7 @@ async function openDrawer(uuid){
   const t=_pendingAll.find(x=>x.id===uuid)||_recentAll.find(x=>x.id===uuid);
   const dr=$('#drawer');
   dr.scrollTop=0;
-  if(!dr.classList.contains('open')) rememberInvoker(`[data-uuid="${uuid}"] [role="button"]`);
+  if(!dr.classList.contains('open')) rememberInvoker(`[data-uuid="${(globalThis.CSS&&CSS.escape?CSS.escape(String(uuid)):String(uuid).replace(/["\\]/g,"\\$&"))}"] [role="button"]`);
   $('#d-title').textContent=(t&&t.title)||uuid;
   $('#d-meta').innerHTML=t?`${ptrigger(t)}<span class="age">${t.age_days!=null?Math.round(t.age_days)+'d old':''}</span>${dueChip(t)}<span class="score">${(t.priority_score||0).toFixed(2)}</span>${originTag(t,true)}${domainTag(t)}`:'';
   $('#d-desc').textContent=(t&&(t.description||t.ai_reasoning))||'(no description)';
@@ -2980,7 +2981,7 @@ let _editId=null, _editInitial=null, _composeSession=0;
 function openEdit(id){
   const t=_pendingAll.find(x=>(x.pt_id||x.id)===id||x.id===id)
         ||_recentAll.find(x=>(x.pt_id||x.id)===id||x.id===id); if(!t) return;
-  rememberInvoker(`[data-id="${id}"] .pchip`);
+  rememberInvoker(`[data-id="${(globalThis.CSS&&CSS.escape?CSS.escape(String(id)):String(id).replace(/["\\]/g,"\\$&"))}"] .pchip`);
   ++_composeSession; _editId=id; _popupOpen=true;
   $('#c-create').textContent='Save changes';
   $('#compose-h').textContent='Edit '+(t.pt_id||'task');

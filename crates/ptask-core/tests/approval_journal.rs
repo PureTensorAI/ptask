@@ -756,3 +756,33 @@ fn revoked_approval_stays_refused_even_if_the_row_is_edited_back() {
         "{v:?}"
     );
 }
+
+#[test]
+fn null_decided_by_is_refused_in_enforce_mode() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let s = setup(Some("enforce"));
+    let ap = request(&s.db, Some("1h"));
+    approve(&s.db, &ap.ap_id());
+
+    let conn = rusqlite::Connection::open(s.db_path()).unwrap();
+    conn.execute_batch("DROP TRIGGER IF EXISTS approvals_lock_after_decision;")
+        .unwrap();
+    conn.execute("UPDATE approvals SET decided_by = NULL", [])
+        .unwrap();
+    drop(conn);
+
+    assert!(
+        matches!(
+            approvals::verify(&s.db, &ap.ap_id(), &PayloadSource::Digest(digest())),
+            Err(Error::Approval(ApprovalError::Unverified(_)))
+        ),
+        "verify must refuse NULL decided_by in enforce mode"
+    );
+    assert!(
+        matches!(
+            consume(&s.db, &ap.ap_id(), &digest()),
+            Err(Error::Approval(ApprovalError::Unverified(_)))
+        ),
+        "consume must refuse NULL decided_by in enforce mode"
+    );
+}

@@ -370,11 +370,12 @@ fn next_episode_source_file(
     db: &ptask_core::Db,
     source_file: &str,
 ) -> Result<String, ptask_core::Error> {
+    let prefix = format!("{source_file}#episode=");
     let n: i64 = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT COUNT(*) FROM raw_items
-             WHERE source_file = ?1 OR source_file LIKE ?2",
-            rusqlite::params![source_file, format!("{source_file}#episode=%")],
+             WHERE source_file = ?1 OR substr(source_file, 1, length(?2)) = ?2",
+            rusqlite::params![source_file, prefix],
             |r| r.get(0),
         )?)
     })?;
@@ -1090,5 +1091,28 @@ mod tests {
         let long = recovery_note("k", "c", Some(&"x".repeat(50_000)));
         assert!(long.chars().count() < ptask_core::notes::MAX_NOTE_CHARS);
         assert!(ptask_core::notes::normalize(&long).is_ok());
+    }
+
+    #[test]
+    fn next_episode_source_file_treats_sql_like_wildcards_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ptask_core::Db::open(dir.path().join("cap.db")).unwrap();
+        ptask_core::raw_items::insert_idempotent(&db, "disk full", "incident", "alert_1").unwrap();
+        ptask_core::raw_items::insert_idempotent(&db, "other", "incident", "alertX1#episode=2")
+            .unwrap();
+        ptask_core::raw_items::insert_idempotent(&db, "other2", "incident", "alertX1#episode=3")
+            .unwrap();
+        assert_eq!(
+            next_episode_source_file(&db, "alert_1").unwrap(),
+            "alert_1#episode=2"
+        );
+
+        ptask_core::raw_items::insert_idempotent(&db, "cpu", "incident", "cpu_90%").unwrap();
+        ptask_core::raw_items::insert_idempotent(&db, "cpu2", "incident", "cpu_9000#episode=2")
+            .unwrap();
+        assert_eq!(
+            next_episode_source_file(&db, "cpu_90%").unwrap(),
+            "cpu_90%#episode=2"
+        );
     }
 }
