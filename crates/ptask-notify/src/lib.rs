@@ -526,6 +526,80 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static CAPTURED_LOGS: std::cell::RefCell<Option<SharedWriter>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[derive(Clone, Copy)]
+    struct ThreadLocalWriter;
+
+    enum MaybeWriter {
+        Capture(LockedWriter),
+        Sink(io::Sink),
+    }
+
+    impl Write for MaybeWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Capture(w) => w.write(bytes),
+                Self::Sink(s) => s.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Capture(w) => w.flush(),
+                Self::Sink(s) => s.flush(),
+            }
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for ThreadLocalWriter {
+        type Writer = MaybeWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CAPTURED_LOGS
+                .with(|slot| slot.borrow().as_ref().map(|w| w.make_writer()))
+                .map_or_else(|| MaybeWriter::Sink(io::sink()), MaybeWriter::Capture)
+        }
+    }
+
+    struct LogCaptureGuard;
+
+    impl Drop for LogCaptureGuard {
+        fn drop(&mut self) {
+            CAPTURED_LOGS.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    /// Install a single global subscriber once for this test binary so
+    /// concurrent tests hitting the same `tracing` callsite never race with
+    /// `tracing-core`'s single-dispatcher (`has_just_one`) interest cache,
+    /// where a thread without a scoped subscriber can cache `Interest::never()`.
+    fn init_test_tracing() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(ThreadLocalWriter)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+
+    fn capture_logs() -> (SharedWriter, LogCaptureGuard) {
+        init_test_tracing();
+        let logs = SharedWriter::default();
+        CAPTURED_LOGS.with(|slot| {
+            *slot.borrow_mut() = Some(logs.clone());
+        });
+        (logs, LogCaptureGuard)
+    }
+
     fn pending_with(payload: Option<Vec<u8>>) -> Approval {
         Approval {
             uuid: "u".into(),
@@ -800,13 +874,7 @@ mod tests {
             telegram_api_base: Some(format!("http://{addr}")),
             ..Default::default()
         };
-        let logs = SharedWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let (logs, _guard) = capture_logs();
         let sent = HttpDispatch.send_telegram(&cfg, "x", &[]).await.unwrap();
         server.join().unwrap();
         assert!(!sent);
@@ -823,6 +891,7 @@ mod tests {
     /// port so no real network is touched.
     #[tokio::test]
     async fn telegram_connection_refused_is_ok_false() {
+        init_test_tracing();
         let cfg = DispatchCfg {
             telegram_token: Some("test".into()),
             telegram_chat_id: Some(1),
@@ -841,15 +910,8 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        let logs = SharedWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_telegram_send_error(&error);
-        });
+        let (logs, _guard) = capture_logs();
+        log_telegram_send_error(&error);
         let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(output.contains("error_kind"), "captured logs: {output:?}");
         assert!(!output.contains(token));
@@ -968,6 +1030,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn telegram_send_does_not_follow_redirects() {
+        init_test_tracing();
         let (redir_addr, redir_task, canary_task) = redirect_server().await;
         let cfg = DispatchCfg {
             telegram_token: Some("test-token".into()),
