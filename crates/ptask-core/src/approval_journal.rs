@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 type HmacSha256 = Hmac<Sha256>;
 
 const SEP: char = '\u{1f}';
+const CURRENT_VERSION: u8 = 2;
+const MAC_V2_DOMAIN: &[u8] = b"ptask-approval-journal-v2\0";
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub struct Journal {
 /// or consume_void (a consume whose database transaction did not commit).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u8>,
     pub n: u64,
     pub ts: String,
     pub ev: String,
@@ -136,7 +140,22 @@ impl Journal {
         Ok(trimmed)
     }
 
-    fn mac(key: &[u8], r: &Record) -> String {
+    fn update_field(m: &mut HmacSha256, s: &str) {
+        m.update(&(s.len() as u64).to_be_bytes());
+        m.update(s.as_bytes());
+    }
+
+    fn update_opt_field(m: &mut HmacSha256, s: Option<&str>) {
+        match s {
+            None => m.update(&[0u8]),
+            Some(val) => {
+                m.update(&[1u8]);
+                Self::update_field(m, val);
+            }
+        }
+    }
+
+    fn mac_state_v1(key: &[u8], r: &Record) -> HmacSha256 {
         let mut m = HmacSha256::new_from_slice(key).expect("hmac accepts any key length");
         let body = [
             r.n.to_string(),
@@ -151,7 +170,49 @@ impl Journal {
         ]
         .join(&SEP.to_string());
         m.update(body.as_bytes());
+        m
+    }
+
+    fn mac_state_v2(key: &[u8], r: &Record) -> HmacSha256 {
+        let mut m = HmacSha256::new_from_slice(key).expect("hmac accepts any key length");
+        m.update(MAC_V2_DOMAIN);
+        m.update(&r.n.to_be_bytes());
+        Self::update_field(&mut m, &r.ts);
+        Self::update_field(&mut m, &r.ev);
+        Self::update_field(&mut m, &r.uuid);
+        Self::update_field(&mut m, &r.digest);
+        Self::update_field(&mut m, &r.kind);
+        Self::update_opt_field(&mut m, r.expires_at.as_deref());
+        Self::update_field(&mut m, &r.actor);
+        Self::update_field(&mut m, &r.prev);
+        m
+    }
+
+    fn mac_state(key: &[u8], r: &Record) -> Option<HmacSha256> {
+        match r.v {
+            // Unversioned records remain readable for existing chains.
+            None => Some(Self::mac_state_v1(key, r)),
+            Some(CURRENT_VERSION) => Some(Self::mac_state_v2(key, r)),
+            Some(_) => None,
+        }
+    }
+
+    fn mac(key: &[u8], r: &Record) -> String {
+        let m = Self::mac_state(key, r).expect("supported journal record version");
         hex::encode(m.finalize().into_bytes())
+    }
+
+    fn verify_mac(key: &[u8], r: &Record) -> bool {
+        if r.mac.len() != 64 || r.mac.bytes().any(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        let Ok(want) = hex::decode(&r.mac) else {
+            return false;
+        };
+        let Some(m) = Self::mac_state(key, r) else {
+            return false;
+        };
+        m.verify_slice(&want).is_ok()
     }
 
     /// Parse and verify the whole chain. Err on any broken link, bad MAC,
@@ -165,7 +226,7 @@ impl Journal {
             }
             let r: Record = serde_json::from_str(line)
                 .map_err(|_| unverified(format!("journal line {} unparsable", i + 1)))?;
-            if r.n != out.len() as u64 + 1 || r.prev != prev || Self::mac(key, &r) != r.mac {
+            if r.n != out.len() as u64 + 1 || r.prev != prev || !Self::verify_mac(key, &r) {
                 return Err(unverified(format!(
                     "journal chain broken at record {}",
                     r.n
@@ -212,6 +273,7 @@ impl Journal {
         chain: &[Record],
         mut r: Record,
     ) -> Result<()> {
+        r.v = Some(CURRENT_VERSION);
         r.n = chain.len() as u64 + 1;
         r.prev = chain
             .last()
@@ -227,6 +289,7 @@ impl Journal {
 
     fn record(ev: &str, claim: &Claim, actor: &str, ts: &str) -> Record {
         Record {
+            v: Some(CURRENT_VERSION),
             n: 0,
             ts: ts.to_string(),
             ev: ev.to_string(),
@@ -424,4 +487,104 @@ fn consume_is_open(chain: &[Record], uuid: &str) -> bool {
         }
     }
     consumed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(actor: &str, expires_at: Option<&str>, prev: &str) -> Record {
+        Record {
+            v: Some(CURRENT_VERSION),
+            n: 1,
+            ts: "2026-12-26T00:00:00+00:00".into(),
+            ev: "approve".into(),
+            uuid: "u-1".into(),
+            digest: "a".repeat(64),
+            kind: "deploy".into(),
+            expires_at: expires_at.map(str::to_string),
+            actor: actor.into(),
+            prev: prev.into(),
+            mac: String::new(),
+        }
+    }
+
+    #[test]
+    fn mac_distinguishes_none_expiry_from_dash() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let none_rec = sample("operator", None, GENESIS);
+        let dash_rec = sample("operator", Some("-"), GENESIS);
+        assert_ne!(
+            Journal::mac(key, &none_rec),
+            Journal::mac(key, &dash_rec),
+            "expires_at None and Some(\"-\") must not share the same MAC"
+        );
+    }
+
+    #[test]
+    fn mac_does_not_collide_on_unit_separator_in_actor() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let a = sample("op\u{1f}left", None, "right");
+        let b = sample("op", None, "left\u{1f}right");
+        assert_ne!(
+            Journal::mac(key, &a),
+            Journal::mac(key, &b),
+            "delimiter inside actor must not collide across field boundaries"
+        );
+    }
+
+    #[test]
+    fn verify_mac_rejects_downgrade_unknown_version_and_uppercase_hex() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let mut r = sample("op\u{1f}actor", Some("-"), GENESIS);
+        r.mac = Journal::mac(key, &r);
+        assert!(Journal::verify_mac(key, &r));
+
+        let mut stripped = r.clone();
+        stripped.v = None;
+        assert!(!Journal::verify_mac(key, &stripped));
+
+        let mut unknown = r.clone();
+        unknown.v = Some(99);
+        assert!(!Journal::verify_mac(key, &unknown));
+
+        let mut upper = r.clone();
+        upper.mac = upper.mac.to_ascii_uppercase();
+        assert!(!Journal::verify_mac(key, &upper));
+    }
+
+    #[test]
+    fn legacy_v1_chain_verifies_and_upgrades_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key");
+        let key = b"0123456789abcdef0123456789abcdef";
+        std::fs::write(&key_path, key).unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let mut v1 = sample("operator", None, GENESIS);
+        v1.v = None;
+        v1.mac = hex::encode(Journal::mac_state_v1(key, &v1).finalize().into_bytes());
+        let line = serde_json::to_string(&v1).unwrap();
+        assert!(!line.contains("\"v\":"));
+        std::fs::write(&journal_path, format!("{line}\n")).unwrap();
+
+        let j = Journal::new(Mode::Enforce, &journal_path, &key_path);
+        assert_eq!(j.verify().unwrap(), 1);
+        j.append(
+            "consume",
+            &Claim {
+                uuid: "u-1",
+                digest: &v1.digest,
+                kind: "deploy",
+                expires_at: None,
+                decided_by: Some("operator"),
+            },
+            "executor",
+            "2026-12-26T00:00:01+00:00",
+        )
+        .unwrap();
+        assert_eq!(j.verify().unwrap(), 2);
+        let written = std::fs::read_to_string(&journal_path).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert!(lines[1].contains("\"v\":2"));
+    }
 }

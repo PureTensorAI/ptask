@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -1735,3 +1736,63 @@ class VoiceGatewayTests(unittest.TestCase):
                     server._gateway_extract("buy milk", "2026-10-07")
         for ok in ("http://100.121.42.54:8794", "http://192.168.4.183:8794", "http://127.0.0.1:8794"):
             self.assertEqual(server._gateway_url(ok), ok)
+
+    def _redirect_pair(self):
+        hits = []
+
+        class Canary(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(("GET", self.path))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self):
+                hits.append(("POST", self.path))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_a):
+                pass
+
+        canary = http.server.HTTPServer(("127.0.0.1", 0), Canary)
+        threading.Thread(target=canary.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (canary.shutdown(), canary.server_close()))
+        target = "http://127.0.0.1:%d/hit" % canary.server_port
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                _n = int(self.headers.get("Content-Length", "0"))
+                if _n:
+                    self.rfile.read(_n)
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_a):
+                pass
+
+        redir = http.server.HTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=redir.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (redir.shutdown(), redir.server_close()))
+        return "http://127.0.0.1:%d" % redir.server_port, hits
+
+    def test_gateway_extract_does_not_follow_redirects(self):
+        redir_url, hits = self._redirect_pair()
+        with mock.patch.object(server, "VOICE_GATEWAY_URL", redir_url):
+            with self.assertRaises(urllib.error.HTTPError):
+                server._gateway_extract("buy milk", "2026-10-07")
+        self.assertEqual(hits, [])
+
+    def test_vllm_extract_does_not_follow_redirects(self):
+        redir_url, hits = self._redirect_pair()
+        with mock.patch.object(server, "VOICE_FALLBACK_URL", redir_url + "/v1/chat/completions"):
+            with self.assertRaises(urllib.error.HTTPError):
+                server._vllm_extract("buy milk", "2026-10-07")
+        self.assertEqual(hits, [])
+
+    def test_vllm_extract_refuses_public_url(self):
+        for url in ("http://93.184.216.34:8600/v1/chat/completions", "https://example.com/v1/chat/completions"):
+            with mock.patch.object(server, "VOICE_FALLBACK_URL", url):
+                with self.assertRaises(RuntimeError):
+                    server._vllm_extract("buy milk", "2026-10-07")

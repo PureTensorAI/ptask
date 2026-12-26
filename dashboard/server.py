@@ -100,6 +100,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing
@@ -1256,6 +1257,14 @@ def _gateway_url(url: str) -> str:
     return url
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
 def _gateway_extract(transcript: str, today: str) -> dict:
     """Field extraction via the model-gateway: Bedrock Converse over plain HTTP, no AWS."""
     req = {
@@ -1268,7 +1277,7 @@ def _gateway_extract(transcript: str, today: str) -> dict:
     url = _gateway_url(VOICE_GATEWAY_URL) + "/model/" + urllib.parse.quote(VOICE_MODEL, safe="") + "/converse"
     http = urllib.request.Request(url, data=json.dumps(req).encode(),
                                   headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(http, timeout=40) as resp:
+    with _NO_REDIRECT_OPENER.open(http, timeout=40) as resp:
         payload = json.load(resp)
     # Claude 5.x may lead with a thinking block; Converse text blocks carry a "text" key.
     blocks = ((payload.get("output") or {}).get("message") or {}).get("content") or []
@@ -1286,9 +1295,10 @@ def _vllm_extract(transcript: str, today: str) -> dict:
     if VOICE_FALLBACK_EFFORT:
         payload["reasoning_effort"] = VOICE_FALLBACK_EFFORT
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(VOICE_FALLBACK_URL, data=data,
+    url = _gateway_url(VOICE_FALLBACK_URL)
+    req = urllib.request.Request(url, data=data,
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=40) as resp:
+    with _NO_REDIRECT_OPENER.open(req, timeout=40) as resp:
         out = json.load(resp)
     content = out["choices"][0]["message"].get("content")
     if not content:  # reasoning-parser seats answer with content: null on a bad effort

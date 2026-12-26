@@ -317,7 +317,7 @@ fn render(db: &Db) -> ptask_core::Result<String> {
     Ok(out)
 }
 
-/// Escape `"` and `\` per Prometheus text format.
+/// Escape `\`, `"`, `\n`, and `\r` per Prometheus text format.
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -325,8 +325,19 @@ fn escape(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn escape_handles_prometheus_label_specials_including_cr() {
+        assert_eq!(escape("a\\b\"c\nd\re"), r#"a\\b\"c\nd\re"#);
+    }
 }

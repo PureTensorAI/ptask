@@ -24,6 +24,17 @@ pub enum InlineButton {
     Url { text: String, url: String },
 }
 
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("build notify HTTP client")
+    })
+}
+
 /// Telegram's message limit, in UTF-16 code units after entity parsing.
 const TELEGRAM_MAX_UNITS: usize = 4096;
 /// UTF-16 units of payload preview a ping carries. The payload gets the
@@ -221,7 +232,7 @@ pub async fn send_telegram_markup(
             .collect();
         body["reply_markup"] = serde_json::json!({"inline_keyboard": rows});
     }
-    let client = reqwest::Client::new();
+    let client = http_client();
     match client
         .post(url)
         .json(&body)
@@ -352,7 +363,7 @@ impl Dispatch for HttpDispatch {
             "age_days": req.age_days,
             "dismissal_count": req.dismissal_count,
         });
-        let client = reqwest::Client::new();
+        let client = http_client();
         let resp = client
             .post(url)
             .json(&body)
@@ -513,6 +524,80 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             LockedWriter(Arc::clone(&self.0))
         }
+    }
+
+    thread_local! {
+        static CAPTURED_LOGS: std::cell::RefCell<Option<SharedWriter>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[derive(Clone, Copy)]
+    struct ThreadLocalWriter;
+
+    enum MaybeWriter {
+        Capture(LockedWriter),
+        Sink(io::Sink),
+    }
+
+    impl Write for MaybeWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Capture(w) => w.write(bytes),
+                Self::Sink(s) => s.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Capture(w) => w.flush(),
+                Self::Sink(s) => s.flush(),
+            }
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for ThreadLocalWriter {
+        type Writer = MaybeWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CAPTURED_LOGS
+                .with(|slot| slot.borrow().as_ref().map(|w| w.make_writer()))
+                .map_or_else(|| MaybeWriter::Sink(io::sink()), MaybeWriter::Capture)
+        }
+    }
+
+    struct LogCaptureGuard;
+
+    impl Drop for LogCaptureGuard {
+        fn drop(&mut self) {
+            CAPTURED_LOGS.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    /// Install a single global subscriber once for this test binary so
+    /// concurrent tests hitting the same `tracing` callsite never race with
+    /// `tracing-core`'s single-dispatcher (`has_just_one`) interest cache,
+    /// where a thread without a scoped subscriber can cache `Interest::never()`.
+    fn init_test_tracing() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(ThreadLocalWriter)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+
+    fn capture_logs() -> (SharedWriter, LogCaptureGuard) {
+        init_test_tracing();
+        let logs = SharedWriter::default();
+        CAPTURED_LOGS.with(|slot| {
+            *slot.borrow_mut() = Some(logs.clone());
+        });
+        (logs, LogCaptureGuard)
     }
 
     fn pending_with(payload: Option<Vec<u8>>) -> Approval {
@@ -789,13 +874,7 @@ mod tests {
             telegram_api_base: Some(format!("http://{addr}")),
             ..Default::default()
         };
-        let logs = SharedWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let (logs, _guard) = capture_logs();
         let sent = HttpDispatch.send_telegram(&cfg, "x", &[]).await.unwrap();
         server.join().unwrap();
         assert!(!sent);
@@ -812,6 +891,7 @@ mod tests {
     /// port so no real network is touched.
     #[tokio::test]
     async fn telegram_connection_refused_is_ok_false() {
+        init_test_tracing();
         let cfg = DispatchCfg {
             telegram_token: Some("test".into()),
             telegram_chat_id: Some(1),
@@ -830,15 +910,8 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        let logs = SharedWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_telegram_send_error(&error);
-        });
+        let (logs, _guard) = capture_logs();
+        log_telegram_send_error(&error);
         let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(output.contains("error_kind"), "captured logs: {output:?}");
         assert!(!output.contains(token));
@@ -924,5 +997,78 @@ mod tests {
         let cfg = DispatchCfg::default();
         assert!(!HttpDispatch.send_telegram(&cfg, "x", &[]).await.unwrap());
         assert!(!HttpDispatch.send_email(&cfg, "s", "b").await.unwrap());
+    }
+
+    async fn redirect_server() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        let canary_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_millis(300), canary.accept())
+                .await
+                .is_ok()
+        });
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let redir_task = tokio::spawn(async move {
+            let (mut s, _) = redir.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{canary_addr}/hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        });
+        (redir_addr, redir_task, canary_task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn telegram_send_does_not_follow_redirects() {
+        init_test_tracing();
+        let (redir_addr, redir_task, canary_task) = redirect_server().await;
+        let cfg = DispatchCfg {
+            telegram_token: Some("test-token".into()),
+            telegram_chat_id: Some(1),
+            telegram_api_base: Some(format!("http://{redir_addr}")),
+            ..Default::default()
+        };
+        let sent = HttpDispatch
+            .send_telegram(&cfg, "hello", &[])
+            .await
+            .unwrap();
+        assert!(!sent);
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "telegram send must not follow redirects"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compose_via_hal_does_not_follow_redirects() {
+        let (redir_addr, redir_task, canary_task) = redirect_server().await;
+        let cfg = DispatchCfg {
+            hal_nudge_url: Some(format!("http://{redir_addr}/nudge")),
+            ..Default::default()
+        };
+        let req = NudgeRequest {
+            task_uuid: "u1".into(),
+            title: "t".into(),
+            level: 1,
+            age_days: 1,
+            dismissal_count: 0,
+        };
+        assert!(HttpDispatch.compose_via_hal(&cfg, &req).await.is_none());
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "compose_via_hal must not follow redirects"
+        );
     }
 }

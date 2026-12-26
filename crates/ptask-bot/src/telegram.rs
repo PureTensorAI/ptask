@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Bot {
     token: Arc<str>,
+    api_base: Arc<str>,
     client: reqwest::Client,
 }
 
@@ -47,7 +48,17 @@ impl Bot {
     pub fn new(token: &str) -> Self {
         Self {
             token: Arc::from(token.to_string()),
-            client: reqwest::Client::new(),
+            api_base: Arc::from("https://api.telegram.org"),
+            client: build_client(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_api_base(token: &str, api_base: &str) -> Self {
+        Self {
+            token: Arc::from(token.to_string()),
+            api_base: Arc::from(api_base.to_string()),
+            client: build_client(),
         }
     }
 
@@ -134,7 +145,12 @@ impl Bot {
     }
 
     fn api_url(&self, method: &str) -> String {
-        format!("https://api.telegram.org/bot{}/{}", self.token, method)
+        format!(
+            "{}/bot{}/{}",
+            self.api_base.trim_end_matches('/'),
+            self.token,
+            method
+        )
     }
 }
 
@@ -160,6 +176,14 @@ where
             "telegram: {failed} of {total} message chunk(s) not sent"
         ))),
     }
+}
+
+fn build_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .expect("build telegram HTTP client")
 }
 
 /// Telegram's sendMessage limit: 4096 characters counted as UTF-16 code
@@ -389,5 +413,58 @@ mod tests {
         let chunks = split_for_telegram(&format!("head\n{line}"), 4096);
         assert!(chunks.iter().all(|c| c.chars().count() <= 4096));
         assert_eq!(chunks.concat(), format!("head\n{line}"));
+    }
+
+    async fn redirect_pair() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        let canary_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_millis(300), canary.accept())
+                .await
+                .is_ok()
+        });
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let redir_task = tokio::spawn(async move {
+            let (mut s, _) = redir.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{canary_addr}/hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        });
+        (redir_addr, redir_task, canary_task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_updates_does_not_follow_redirects() {
+        let (redir_addr, redir_task, canary_task) = redirect_pair().await;
+        let bot = super::Bot::with_api_base("test-token", &format!("http://{redir_addr}"));
+        assert!(bot.get_updates(None, 1).await.is_err());
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "get_updates must not follow redirects"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_message_does_not_follow_redirects() {
+        let (redir_addr, redir_task, canary_task) = redirect_pair().await;
+        let bot = super::Bot::with_api_base("test-token", &format!("http://{redir_addr}"));
+        assert!(bot.send_message(super::ChatId(1), "hi").await.is_err());
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "send_message must not follow redirects"
+        );
     }
 }

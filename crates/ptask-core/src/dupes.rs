@@ -793,20 +793,32 @@ pub fn merge(
     children.remove(&canon.id);
     let mut subtasks_moved = Vec::new();
     for child in &children {
-        tx.execute(
+        let moved = tx.execute(
             "UPDATE tasks SET parent_uuid=?1 WHERE id=?2 AND parent_uuid=?3",
             params![canon.id, child, dup.id],
         )?;
-        tx.execute(
-            "DELETE FROM task_links WHERE from_uuid=?1 AND to_uuid=?2 AND kind='subtask_of'",
-            params![child, dup.id],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
-             VALUES (?1, ?2, 'subtask_of', ?3)",
-            params![child, canon.id, now],
-        )?;
-        subtasks_moved.push(pt_handle(&tx, child)?);
+        let current_parent: Option<Option<String>> = tx
+            .query_row("SELECT parent_uuid FROM tasks WHERE id=?1", [child], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        // Only rewrite subtask_of when this merge moved parent_uuid (or for
+        // legacy link-only rows with NULL parent_uuid). Leave stale links
+        // alone when child.parent_uuid already belongs to a different task.
+        if moved == 1 || matches!(current_parent, Some(None)) {
+            let unlinked = tx.execute(
+                "DELETE FROM task_links WHERE from_uuid=?1 AND to_uuid=?2 AND kind='subtask_of'",
+                params![child, dup.id],
+            )?;
+            if moved == 1 || unlinked == 1 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO task_links (from_uuid, to_uuid, kind, created_at)
+                     VALUES (?1, ?2, 'subtask_of', ?3)",
+                    params![child, canon.id, now],
+                )?;
+                subtasks_moved.push(pt_handle(&tx, child)?);
+            }
+        }
     }
 
     let criteria_carried: Vec<i64> = if owed.is_empty() {
@@ -1782,5 +1794,94 @@ mod tests {
             vec![other.id.clone()],
             "unmerge must not attach a second subtask_of link back to the reopened duplicate"
         );
+    }
+
+    #[test]
+    fn merge_does_not_move_subtask_of_link_when_parent_uuid_differs() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let canon = add(&db, "Canonical task");
+        let dup = add(&db, "Duplicate task");
+        let other = add(&db, "Real parent");
+        let child = add(&db, "Subtask");
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE tasks SET parent_uuid=?1 WHERE id=?2",
+                params![other.id, child.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![child.id, other.id],
+            )?;
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![child.id, dup.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let report = merge(&db, &dup.id, &canon.id, None, &ctx).unwrap();
+        assert!(
+            report.subtasks_moved.is_empty(),
+            "stale link on child owned by another parent must not be reported as moved: {:?}",
+            report.subtasks_moved
+        );
+        let (parent_uuid, targets): (Option<String>, Vec<String>) = db
+            .with_conn(|c| {
+                let p: Option<String> = c.query_row(
+                    "SELECT parent_uuid FROM tasks WHERE id=?1",
+                    [&child.id],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = c.prepare(
+                    "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='subtask_of'",
+                )?;
+                let targets: Vec<String> = stmt
+                    .query_map([&child.id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                Ok((p, targets))
+            })
+            .unwrap();
+        assert_eq!(parent_uuid.as_deref(), Some(other.id.as_str()));
+        assert!(
+            !targets.contains(&canon.id),
+            "merge must not add a subtask_of link to canon when child.parent_uuid is another task: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn merge_still_moves_link_only_subtask_with_null_parent_uuid() {
+        let ctx = EventCtx::test();
+        let (_d, db) = fresh();
+        let canon = add(&db, "Canonical task");
+        let dup = add(&db, "Duplicate task");
+        let child = add(&db, "Legacy link-only subtask");
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO task_links (from_uuid, to_uuid, kind, created_at)
+                 VALUES (?1, ?2, 'subtask_of', '2026-01-01T00:00:00+00:00')",
+                params![child.id, dup.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let report = merge(&db, &dup.id, &canon.id, None, &ctx).unwrap();
+        assert_eq!(report.subtasks_moved.len(), 1);
+        let targets: Vec<String> = db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT to_uuid FROM task_links WHERE from_uuid=?1 AND kind='subtask_of'",
+                )?;
+                let targets: Vec<String> = stmt
+                    .query_map([&child.id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                Ok(targets)
+            })
+            .unwrap();
+        assert_eq!(targets, vec![canon.id]);
     }
 }

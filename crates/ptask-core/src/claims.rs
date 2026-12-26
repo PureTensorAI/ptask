@@ -114,6 +114,18 @@ pub(crate) fn new_claim_token() -> String {
     format!("ct_{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Compare two byte slices without early-exit on content mismatch.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn presented_token(token: Option<&str>) -> Option<&str> {
     token.map(str::trim).filter(|t| !t.is_empty())
 }
@@ -295,7 +307,9 @@ pub fn heartbeat(
     let Some((status, holder, at, stored_token)) = current else {
         return Err(Error::Other("claim lost: task not found; stop work".into()));
     };
-    let token_ok = stored_token.as_deref() == Some(claim_token);
+    let token_ok = stored_token
+        .as_deref()
+        .is_some_and(|s| constant_time_eq(s.as_bytes(), claim_token.as_bytes()));
     let actor_ok = holder
         .as_deref()
         .is_some_and(|h| h.eq_ignore_ascii_case(&ctx.actor));
@@ -373,7 +387,10 @@ pub fn release(
         )));
     }
     let presented = presented_token(claim_token);
-    let token_ok = matches!((presented, stored_token.as_deref()), (Some(p), Some(s)) if p == s);
+    let token_ok = matches!(
+        (presented, stored_token.as_deref()),
+        (Some(p), Some(s)) if constant_time_eq(p.as_bytes(), s.as_bytes())
+    );
     let actor_ok = holder
         .as_deref()
         .is_some_and(|h| h.eq_ignore_ascii_case(&ctx.actor));
@@ -795,5 +812,13 @@ mod tests {
         for bad in ["", "0m", "2d", "abc", "-5", "99999999999999999h"] {
             assert!(parse_lease(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_bytes() {
+        assert!(constant_time_eq(b"tok-123", b"tok-123"));
+        assert!(!constant_time_eq(b"tok-123", b"tok-124"));
+        assert!(!constant_time_eq(b"tok-123", b"tok-12"));
+        assert!(constant_time_eq(b"", b""));
     }
 }
