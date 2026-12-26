@@ -1648,9 +1648,16 @@ async fn voice_proxy(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    // One pooled client per process instead of a fresh one per request.
+    // One pooled client per process instead of a fresh one per request; refuse
+    // redirects so an upstream shim cannot steer requests to another host.
     static VOICE_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = VOICE_CLIENT.get_or_init(reqwest::Client::new);
+    let client = VOICE_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("build voice HTTP client")
+    });
     match client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, ctype)
@@ -2321,5 +2328,59 @@ mod tests {
             m.insert(header::ORIGIN, HeaderValue::from_str(bad).unwrap());
             assert!(!super::origin_ok(&m), "accepted bad Origin {bad:?}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn voice_proxy_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        let canary_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_millis(300), canary.accept())
+                .await
+                .is_ok()
+        });
+
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let redir_task = tokio::spawn(async move {
+            let (mut s, _) = redir.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{canary_addr}/hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ptask_core::Db::open(dir.path().join("t.db")).unwrap();
+        let dash = ptask_core::config::DashConfig {
+            voice_shim_url: format!("http://{redir_addr}"),
+            ..Default::default()
+        };
+        let state = AppState::new(
+            db,
+            ptask_core::config::AuthConfig::default(),
+            ptask_core::config::WebhookConfig::default(),
+        )
+        .with_dash(dash);
+
+        let resp = super::voice_proxy(
+            state,
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(b"audio"),
+            "/api/voice",
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "voice_proxy must not follow redirects"
+        );
     }
 }

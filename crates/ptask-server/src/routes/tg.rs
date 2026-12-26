@@ -254,15 +254,32 @@ fn approval_callback(
     // Re-check what the ping could show. Pings from older builds carried
     // buttons under looser rules (an 800-char cut, no bidi check), so the
     // button's existence proves nothing. Rejecting stays one tap.
-    if decision == ptask_core::approvals::Decision::Approve
-        && let Ok(ap) = ptask_core::approvals::get(&state.db, ap_id)
-        && !ptask_notify::tap_decidable(&ap)
-    {
-        return err(
-            StatusCode::FORBIDDEN,
-            "this request cannot be approved from Telegram: the ping could not show the \
-             whole payload faithfully; review in the inbox",
-        );
+    if decision == ptask_core::approvals::Decision::Approve {
+        let ap = match ptask_core::approvals::get(&state.db, ap_id) {
+            Ok(ap) => ap,
+            Err(ptask_core::Error::Approval(ptask_core::approvals::ApprovalError::NotFound(
+                msg,
+            ))) => return err(StatusCode::NOT_FOUND, &msg),
+            Err(e) => {
+                tracing::warn!(
+                    target: "ptask::tg",
+                    error = %e,
+                    id = ap_id,
+                    "approval lookup failed before telegram approve"
+                );
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "approval lookup failed; retry in the inbox",
+                );
+            }
+        };
+        if !ptask_notify::tap_decidable(&ap) {
+            return err(
+                StatusCode::FORBIDDEN,
+                "this request cannot be approved from Telegram: the ping could not show the \
+                 whole payload faithfully; review in the inbox",
+            );
+        }
     }
     let ctx = EventCtx {
         actor: "operator@telegram".into(),
@@ -299,4 +316,98 @@ fn snooze_until_3d() -> ptask_core::Result<String> {
     Ok(ptask_core::dates::format_iso(
         &until.with_time_zone(ptask_core::jiff::tz::TimeZone::UTC),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ptask_core::approvals::{PayloadSource, RequestInput};
+    use ptask_core::config::{AuthConfig, DispatchCfg, WebhookConfig};
+    use ptask_core::tokens::Identity;
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ptask_core::Db::open(dir.path().join("t.db")).unwrap();
+        let notify = DispatchCfg {
+            telegram_chat_id: Some(42),
+            ..Default::default()
+        };
+        let state = AppState::new(db, AuthConfig::default(), WebhookConfig::default()).with_notify(
+            notify,
+            vec!["forwarder".into()],
+            true,
+        );
+        (dir, state)
+    }
+
+    fn forwarder() -> Identity {
+        Identity {
+            client_id: "forwarder".into(),
+            scope: Scope::Write,
+        }
+    }
+
+    #[test]
+    fn approval_callback_refuses_non_tap_decidable_approve() {
+        let (_dir, state) = test_state();
+        let ap = ptask_core::approvals::request(
+            &state.db,
+            RequestInput {
+                kind: "email".into(),
+                title: "pay".into(),
+                request_note: None,
+                payload: PayloadSource::File {
+                    bytes: "pay 400\u{202E}9000".into(),
+                    name: None,
+                    reference: None,
+                },
+                task_pt_id: None,
+                expires_in: None,
+            },
+            &EventCtx::test(),
+        )
+        .unwrap()
+        .approval;
+        let req = CallbackReq {
+            data: format!("ptapprove:{}", ap.ap_id()),
+            callback_id: "cb-hazard".into(),
+            from_id: Some(42),
+        };
+        let resp = approval_callback(&state, &forwarder(), "ptapprove", &ap.ap_id(), &req);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            ptask_core::approvals::get(&state.db, &ap.ap_id())
+                .unwrap()
+                .status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn approval_callback_returns_404_when_approval_missing() {
+        let (_dir, state) = test_state();
+        let req = CallbackReq {
+            data: "ptapprove:AP-99999".into(),
+            callback_id: "cb-missing".into(),
+            from_id: Some(42),
+        };
+        let resp = approval_callback(&state, &forwarder(), "ptapprove", "AP-99999", &req);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn approval_callback_fails_closed_when_lookup_errors() {
+        let (_dir, state) = test_state();
+        state
+            .db
+            .with_conn(|c| Ok(c.execute_batch("DROP TABLE approvals;")?))
+            .unwrap();
+        let req = CallbackReq {
+            data: "ptapprove:AP-1".into(),
+            callback_id: "cb-err".into(),
+            from_id: Some(42),
+        };
+        let resp = approval_callback(&state, &forwarder(), "ptapprove", "AP-1", &req);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

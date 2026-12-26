@@ -24,6 +24,17 @@ pub enum InlineButton {
     Url { text: String, url: String },
 }
 
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("build notify HTTP client")
+    })
+}
+
 /// Telegram's message limit, in UTF-16 code units after entity parsing.
 const TELEGRAM_MAX_UNITS: usize = 4096;
 /// UTF-16 units of payload preview a ping carries. The payload gets the
@@ -221,7 +232,7 @@ pub async fn send_telegram_markup(
             .collect();
         body["reply_markup"] = serde_json::json!({"inline_keyboard": rows});
     }
-    let client = reqwest::Client::new();
+    let client = http_client();
     match client
         .post(url)
         .json(&body)
@@ -352,7 +363,7 @@ impl Dispatch for HttpDispatch {
             "age_days": req.age_days,
             "dismissal_count": req.dismissal_count,
         });
-        let client = reqwest::Client::new();
+        let client = http_client();
         let resp = client
             .post(url)
             .json(&body)
@@ -924,5 +935,77 @@ mod tests {
         let cfg = DispatchCfg::default();
         assert!(!HttpDispatch.send_telegram(&cfg, "x", &[]).await.unwrap());
         assert!(!HttpDispatch.send_email(&cfg, "s", "b").await.unwrap());
+    }
+
+    async fn redirect_server() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        let canary_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_millis(300), canary.accept())
+                .await
+                .is_ok()
+        });
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        let redir_task = tokio::spawn(async move {
+            let (mut s, _) = redir.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{canary_addr}/hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        });
+        (redir_addr, redir_task, canary_task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn telegram_send_does_not_follow_redirects() {
+        let (redir_addr, redir_task, canary_task) = redirect_server().await;
+        let cfg = DispatchCfg {
+            telegram_token: Some("test-token".into()),
+            telegram_chat_id: Some(1),
+            telegram_api_base: Some(format!("http://{redir_addr}")),
+            ..Default::default()
+        };
+        let sent = HttpDispatch
+            .send_telegram(&cfg, "hello", &[])
+            .await
+            .unwrap();
+        assert!(!sent);
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "telegram send must not follow redirects"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compose_via_hal_does_not_follow_redirects() {
+        let (redir_addr, redir_task, canary_task) = redirect_server().await;
+        let cfg = DispatchCfg {
+            hal_nudge_url: Some(format!("http://{redir_addr}/nudge")),
+            ..Default::default()
+        };
+        let req = NudgeRequest {
+            task_uuid: "u1".into(),
+            title: "t".into(),
+            level: 1,
+            age_days: 1,
+            dismissal_count: 0,
+        };
+        assert!(HttpDispatch.compose_via_hal(&cfg, &req).await.is_none());
+        redir_task.await.unwrap();
+        assert!(
+            !canary_task.await.unwrap(),
+            "compose_via_hal must not follow redirects"
+        );
     }
 }

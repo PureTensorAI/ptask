@@ -68,6 +68,7 @@ struct RevokeReq {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DecideReq {
     decision: String,
     #[serde(default)]
@@ -346,5 +347,17 @@ mod tests {
             let e = ptask_core::Error::Approval(refusal);
             assert_eq!(err_status(&e), StatusCode::CONFLICT, "{e}");
         }
+    }
+
+    #[test]
+    fn decide_req_rejects_unknown_fields() {
+        let body = serde_json::json!({
+            "decision": "approve",
+            "reason": "typo"
+        });
+        assert!(
+            serde_json::from_value::<DecideReq>(body).is_err(),
+            "DecideReq must reject unknown fields"
+        );
     }
 }
